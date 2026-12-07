@@ -48,7 +48,7 @@ from nostr_mailbox.errors import NostrError
 from nostr_mailbox.keyring import KeyRing
 from nostr_mailbox.relay import MAX_MESSAGE_BYTES
 
-SKILL = Path(__file__).resolve().parents[1] / "skills/nostr-mailbox"
+SRC = Path(__file__).resolve().parents[1] / "src"
 WAIT = 5.0              # the suite's convention: a witness that passes never waits this long
 ENV = (cli.TRUST_ENV, cli.IDENTITY_ENV, cli.SEAT_ENV, "NOSTR_MAILBOX_HOME")
 # The v0.4 contract's discovery budget for the fullest catalog (stdio): ~1,200 tokens.
@@ -494,7 +494,7 @@ def test_the_mcp_subcommand_serves_over_real_pipes(tmp_path):
     done = subprocess.run(
         [sys.executable, "-m", "nostr_mailbox", "--home", str(tmp_path), "--persona", "scout",
          "mcp"], input=requests, capture_output=True, timeout=WAIT,
-        env={**env, "PYTHONPATH": str(SKILL)})
+        env={**env, "PYTHONPATH": str(SRC)})
     assert done.returncode == 0, done.stderr.decode()
     init, listed = _replies(done.stdout)
     assert init["result"]["protocolVersion"] == "2025-06-18"
@@ -1060,7 +1060,7 @@ def test_stdio_files_come_only_from_an_attach_root_by_their_real_path(cli_run, t
                     "channel": "bus", "body": "from the real server",
                     "files": [str(shared / "artifact.bin")]}}})
             env = {**{k: v for k, v in os.environ.items() if k not in ENV},
-                   "PYTHONPATH": str(SKILL)}
+                   "PYTHONPATH": str(SRC)}
             done = subprocess.run(
                 [sys.executable, "-m", "nostr_mailbox", "--home", str(ops), "--persona",
                  "operator", "mcp", "--no-watcher", *flags], input=request, cwd=work,
@@ -1227,7 +1227,7 @@ def test_stdio_answers_while_a_watch_waits_and_a_cancel_ends_it(cli_run, tmp_pat
         _setup(cli_run, relay, ops, "operator", "camp")
         _member(cli_run, relay, ops, "worker")
         env = {**{k: v for k, v in os.environ.items() if k not in ENV},
-               "PYTHONPATH": str(SKILL), "PYTHONFAULTHANDLER": "1"}
+               "PYTHONPATH": str(SRC), "PYTHONFAULTHANDLER": "1"}
         proc = subprocess.Popen(
             [sys.executable, "-m", "nostr_mailbox", "--home", str(ops), "--persona",
              "operator", "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1337,7 +1337,7 @@ def test_a_frame_over_the_cap_is_refused_unread_and_ends_the_session(tmp_path):
               f"a line of more than {cap:,} bytes, over 100% of the {cap:,}-byte frame cap"),
              (header + b"a" * (cap + 1 - len(header)), True,
               f"a header block of more than {cap:,} bytes, over 100% of the {cap:,}-byte")]
-    env = {**{k: v for k, v in os.environ.items() if k not in ENV}, "PYTHONPATH": str(SKILL)}
+    env = {**{k: v for k, v in os.environ.items() if k not in ENV}, "PYTHONPATH": str(SRC)}
     for sent, framed, said in cases:
         with subprocess.Popen([sys.executable, "-m", "nostr_mailbox", "--home", str(tmp_path),
                                "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1376,7 +1376,7 @@ def test_the_mcp_subcommand_forwards_trust_topic_and_timeout_seconds(cli_run, tm
                 f"ws://127.0.0.1:{silent.getsockname()[1]}", "--campaign", "quiet")
         patience = WAIT / 10            # the 25-second default would overrun WAIT
         env = {**{k: v for k, v in os.environ.items() if k not in ENV},
-               "PYTHONPATH": str(SKILL)}
+               "PYTHONPATH": str(SRC)}
 
         def serve(*flags, calls) -> list[dict]:
             requests = b"".join(_framed({"jsonrpc": "2.0", "id": i, "method": "tools/call",
@@ -1499,7 +1499,7 @@ def test_a_tool_result_says_its_json_once_and_a_structured_client_gets_a_summary
         _served(home, calls)
     monkeypatch.delenv(mcp.RESULTS_ENV)
 
-    env = {**{k: v for k, v in os.environ.items() if k not in ENV}, "PYTHONPATH": str(SKILL)}
+    env = {**{k: v for k, v in os.environ.items() if k not in ENV}, "PYTHONPATH": str(SRC)}
     done = subprocess.run([sys.executable, "-m", "nostr_mailbox", "--home", str(home),
                            "--persona", "operator", "mcp", "--results", "structured",
                            "--no-watcher"], input=calls[0] + "\n", env=env,
@@ -2042,7 +2042,7 @@ def test_mcp_http_keeps_its_bearer_0600_and_off_stdout_and_serves_until_ctrl_c(t
     exit 0. `--no-auth` serves loopback only, to a Host naming loopback; a bind beyond
     loopback without a bearer, a token file others can read, and an HTTP flag without
     HTTP each exit 1."""
-    env = {**{k: v for k, v in os.environ.items() if k not in ENV}, "PYTHONPATH": str(SKILL)}
+    env = {**{k: v for k, v in os.environ.items() if k not in ENV}, "PYTHONPATH": str(SRC)}
     home = tmp_path / "home"
 
     printed: list[str] = []

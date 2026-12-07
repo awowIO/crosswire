@@ -1,5 +1,5 @@
 """Witnesses for the Visual Web Console: the protocol engine inside `web/index.html`, and
-the workstation bridge `ui.py` that serves it.
+the workstation bridge `console/server.py` that serves it.
 
 Nothing here is mocked. The engine is lifted verbatim out of the page and run under
 Node.js (tests/web_ui_harness.mjs); it talks to `LoopbackRelay` over a real WebSocket,
@@ -73,8 +73,8 @@ from nostr_mailbox.profile import (
 )
 
 REPO = Path(__file__).resolve().parents[1]
-SKILL = REPO / "skills/nostr-mailbox"
-PAGE = SKILL / "nostr_mailbox/web/index.html"
+SRC = REPO / "src"
+PAGE = SRC / "nostr_mailbox/console/web/index.html"
 HARNESS = Path(__file__).with_name("web_ui_harness.mjs")
 NODE = shutil.which("node")
 needs_node = pytest.mark.skipif(
@@ -229,7 +229,7 @@ def _cli_env() -> dict:
     """The environment a real CLI process gets here: this checkout's package, and none of
     the caller's own NOSTR_MAILBOX_* settings."""
     return {**{k: v for k, v in os.environ.items() if not k.startswith("NOSTR_MAILBOX_")},
-            "PYTHONPATH": str(SKILL)}
+            "PYTHONPATH": str(SRC)}
 
 
 def _session(ws, *, trust: Trust | None = None) -> ui.TopicSession:

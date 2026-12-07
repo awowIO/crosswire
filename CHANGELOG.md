@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The package moved from `skills/nostr-mailbox/nostr_mailbox/` to `src/nostr_mailbox/`,
+  grouped into `crypto`, `protocol`, `storage`, `mcp`, `console`, `cli` and `testing`
+  (the README's repository map). The flat names (`nostr_mailbox.relay`, `.keyring`,
+  `.loopback`, `.mcp_http`, `.ui`, …) still import, as the very modules they moved to,
+  and `nostr_mailbox.cli` / `nostr_mailbox.mcp` stand for `cli.commands` /
+  `mcp.server`. A checkout adds `src/`, not `skills/nostr-mailbox/`, to `sys.path`.
+  `sync_plugin.py --install` copies the package into a skill-only harness's folder.
+
 - Stdio MCP attaches a post's `files` only from under the server's working directory,
   or from `mcp --attach-root DIR` (repeatable) or `CROSSWIRE_ATTACH_ROOT` instead, by
   real path: a symbolic link that leads outside is refused, and so are a Crosswire

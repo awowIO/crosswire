@@ -15,6 +15,8 @@ plugin.json is the single source of truth. Generated:
   hooks/hooks.json                  Claude Code and Codex hooks (HOOKS), which plugin.json names
   .agents/skills/<skill>            relative symlinks to skills/<skill>: repo-root skill discovery
 Antigravity (and Gemini CLI) load the package from ~/.gemini/config/plugins/<name>.
+A skill-directory harness (Pi, Copilot, Cursor, OpenCode) gets skills/<skill> with the
+Python package (src/nostr_mailbox) copied inside it, so the copy runs on its own.
 Every --install links the CLI into ~/.local/bin under both of its names, `nostr-mailbox`
 and `crosswire`.
 Claude Desktop launches the MCP server named in its claude_desktop_config.json: --install
@@ -45,6 +47,7 @@ PAYLOAD = (
     ".agents/plugins",
     "hooks",
     "skills",
+    "src",
     "README.md",
     "docs",
     "CHANGELOG.md",
@@ -52,7 +55,7 @@ PAYLOAD = (
     "SECURITY.md",
     "LICENSE",
 )
-PACKAGE_INIT = "skills/nostr-mailbox/nostr_mailbox/__init__.py"
+PACKAGE_INIT = "src/nostr_mailbox/__init__.py"
 LAUNCHER = "skills/nostr-mailbox/scripts/nostr_mailbox.py"
 # The CLI's names on PATH, each a link to LAUNCHER: the package's own, then crosswire.sh's
 # (pyproject.toml's [project.scripts] installs the same two).
@@ -301,10 +304,12 @@ def install_codex(name: str, dry_run: bool) -> None:
 
 def copy_skill_dir(target: Path, dry_run: bool) -> None:
     """Copy skills/<skill> into a harness skill directory (Pi, Copilot, Cursor, OpenCode),
-    under the same rules as `copy_package`."""
-    skill_root = ROOT / "skills/nostr-mailbox"
-    files = [path for path in package_files() if path.is_relative_to(skill_root)]
-    copy_files(target, skill_root, files, dry_run)
+    with the package it runs as `<target>/src/nostr_mailbox`, where its launcher looks
+    when no checkout surrounds it; under the same rules as `copy_package`."""
+    skill_root, source = ROOT / "skills/nostr-mailbox", ROOT / "src"
+    files = package_files()
+    copy_files(target, skill_root, [p for p in files if p.is_relative_to(skill_root)], dry_run)
+    copy_files(target, ROOT, [p for p in files if p.is_relative_to(source)], dry_run)
 
 
 def pi_agent_dir() -> Path:

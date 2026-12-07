@@ -6,7 +6,7 @@ description: "Cross-machine agent mailbox over a private, invite-gated Nostr rel
 # Nostr mailbox (`inbox` & `bus` over a private relay)
 
 Resolve `scripts/nostr_mailbox.py` relative to this `SKILL.md`. It needs only Python
-3.12 and its standard library, so the folder works wherever it is copied. Installed,
+3.12 and its standard library, and finds its package on its own. Installed,
 the commands are `nostr-mailbox …` (or `crosswire …`).
 
 Every command prints one JSON document (`spool`: lines, or nothing). Exit 0: it completed. Exit 1: it did not, and

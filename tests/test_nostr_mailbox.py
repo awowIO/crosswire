@@ -109,6 +109,7 @@ from nostr_mailbox.relay import INVITE_CLAIM_KIND, invite_code
 
 REPO = Path(__file__).resolve().parents[1]
 SKILL = REPO / "skills/nostr-mailbox"
+SRC = REPO / "src"
 FIXTURES = REPO / "tests/fixtures"
 WAIT = 5.0                      # generous: a witness that passes never waits this long
 # The wake grammar a harness monitor matches: a word, then a UTC stamp.
@@ -1937,7 +1938,7 @@ def test_a_command_signer_is_a_real_program(tmp_path):
     program = tmp_path / "signer.py"
     program.write_text(
         "import json, sys\n"
-        f"sys.path.insert(0, {str(SKILL)!r})\n"
+        f"sys.path.insert(0, {str(SRC)!r})\n"
         "from nostr_mailbox.event import sign_with_secret\n"
         f"event = sign_with_secret(json.load(sys.stdin), bytes.fromhex({SEAT._secret.hex()!r}))\n"
         "json.dump(event.to_dict(), sys.stdout)\n")
@@ -2187,7 +2188,7 @@ def test_every_command_line_in_the_skill_document_parses():
         command = re.sub(r"<[^>]+>", "placeholder", line.split("  #")[0])
         command = command.replace("--condition-rev placeholder", "--condition-rev 1")
         seen.add(parser.parse_args(shlex.split(command)).func.__name__)
-    offered = {name for name in vars(cli) if name.startswith("cmd_")}
+    offered = {name for name in dir(cli) if name.startswith("cmd_")}
     assert seen == offered, f"commands the skill never shows: {sorted(offered - seen)}"
 
 
@@ -2215,10 +2216,11 @@ def test_every_command_line_in_the_documentation_parses():
 
 def test_the_skill_folder_runs_anywhere_on_the_standard_library_alone(tmp_path):
     """`-I -S` hides site-packages: no install, no extras, nothing from another project.
-    Run from another directory, as a harness does, the script finds the package beside
-    it; the folder copied out on its own, as a harness that installs only skills does,
-    runs the same; and every module the package loads is its own or the standard
-    library's."""
+    Run from another directory, as a harness does, the launcher finds the checkout's
+    package (`<skill>/../../src`). A harness that installs only skills (Pi here) gets
+    the folder from `sync_plugin.py --install` with the package copied inside it, and
+    that copy runs the same with no checkout around it. Every module the package loads
+    is its own or the standard library's."""
     script = SKILL / "scripts/nostr_mailbox.py"
     done = subprocess.run([sys.executable, "-I", "-S", str(script), "--home", str(tmp_path),
                            "init", "--name", "drop-in"], capture_output=True, text=True,
@@ -2228,8 +2230,15 @@ def test_the_skill_folder_runs_anywhere_on_the_standard_library_alone(tmp_path):
     assert made["npub"].startswith("npub1") and made["schnorr_backend"] == "pure-python"
     assert load_identity("drop-in", base=tmp_path).pubkey == made["pubkey"]
 
+    agent = tmp_path / "pi-agent"
+    installed = subprocess.run(
+        [sys.executable, str(REPO / "scripts/sync_plugin.py"), "--install", "--harness", "pi"],
+        capture_output=True, text=True, check=False,
+        env={**os.environ, "HOME": str(tmp_path / "home"), "PI_CODING_AGENT_DIR": str(agent)})
+    assert installed.returncode == 0, installed.stderr
     copied = tmp_path / "elsewhere/nostr-mailbox"
-    shutil.copytree(SKILL, copied, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(agent / "skills/nostr-mailbox", copied)
+    assert sorted(p.name for p in copied.iterdir()) == ["SKILL.md", "scripts", "src"]
     alone = subprocess.run([sys.executable, "-I", "-S", str(copied / "scripts/nostr_mailbox.py"),
                             "--home", str(tmp_path), "id", "--name", "drop-in"],
                            capture_output=True, text=True, check=False, cwd=tmp_path)
@@ -2238,12 +2247,15 @@ def test_the_skill_folder_runs_anywhere_on_the_standard_library_alone(tmp_path):
 
     probe = ("import importlib, pkgutil, sys; sys.path.insert(0, sys.argv[1]); "
              "import nostr_mailbox as m; "
-             "[importlib.import_module(f'nostr_mailbox.{i.name}') "
-             " for i in pkgutil.iter_modules(m.__path__) if i.name != '__main__']; "
+             "[importlib.import_module(i.name) "
+             " for i in pkgutil.walk_packages(m.__path__, 'nostr_mailbox.') "
+             " if not i.name.endswith('__main__')]; "
              "print(m.__file__); print(*sorted(sys.modules))")
-    loaded = subprocess.run([sys.executable, "-I", "-S", "-c", probe, str(copied)],
+    loaded = subprocess.run([sys.executable, "-I", "-S", "-c", probe, str(copied / "src")],
                             capture_output=True, text=True, check=True).stdout.split()
-    assert loaded[0] == str(copied / "nostr_mailbox/__init__.py")
+    assert loaded[0] == str(copied / "src/nostr_mailbox/__init__.py")
+    assert {"nostr_mailbox.cli.commands", "nostr_mailbox.mcp.server",
+            "nostr_mailbox.console.server", "nostr_mailbox.testing.loopback"} <= set(loaded)
     foreign = [name for name in loaded[1:] if name.split(".")[0] not in
                {*sys.stdlib_module_names, "nostr_mailbox", "__main__"}]
     assert foreign == [], "the package loaded something outside the standard library"
@@ -2682,7 +2694,7 @@ def _at_a_terminal(tmp_path, name: str, argv: list, answer: str, env: dict) -> s
         [sys.executable, "-m", "nostr_mailbox", "--home", str(tmp_path / name), "--trust",
          str(tmp_path / name / "nostr.toml"), "--identity", name, *argv],
         stdin=slave, stdout=slave, stderr=slave, close_fds=True,
-        env={**os.environ, "PYTHONPATH": str(SKILL), **env})
+        env={**os.environ, "PYTHONPATH": str(SRC), **env})
     os.close(slave)
     shown, typed = b"", False
     deadline = time.monotonic() + WAIT

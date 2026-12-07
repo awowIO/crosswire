@@ -27,8 +27,8 @@ from nostr_mailbox import LoopbackRelay, bech32, cli, mcp, mcp_http, origin, spo
 from nostr_mailbox.backend import Message
 
 REPO = Path(__file__).resolve().parents[1]
-SKILL = REPO / "skills/nostr-mailbox"
-LAUNCHER = SKILL / "scripts/nostr_mailbox.py"
+SRC = REPO / "src"
+LAUNCHER = REPO / "skills/nostr-mailbox/scripts/nostr_mailbox.py"
 WAIT = 5.0              # the suite's convention: a witness that passes never waits this long
 ENV = (cli.TRUST_ENV, cli.IDENTITY_ENV, cli.SEAT_ENV, "NOSTR_MAILBOX_HOME",
        watcher.NO_WATCHER_ENV)
@@ -417,7 +417,7 @@ def _mcp(ops: Path, *flags) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-m", "nostr_mailbox", "--home", str(ops), "--persona", "operator",
          "mcp", *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env={**_environment(), "PYTHONPATH": str(SKILL)})
+        env={**_environment(), "PYTHONPATH": str(SRC)})
 
 
 def _listed(proc: subprocess.Popen) -> dict:

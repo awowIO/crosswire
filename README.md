@@ -271,6 +271,30 @@ is a call that works.
 | `mailbox_board` | `action` | Manage routes, reviews, handoffs and checkpoints |
 | `mailbox_revoke` | `channel`, `member` | Remove a member from a topic you keep and rotate its key |
 
+## Repository map
+
+```text
+src/nostr_mailbox/        the Python package, standard library only
+├── crypto/               secp256k1 · nip44 · bech32 · event · giftwrap
+├── protocol/             ws · transport · relay · groups · keyring · pairwise · acl
+│                         mailbox · backend · blossom · bridge
+├── storage/              vault · identity · profile · origin · spool · watcher · telemetry
+├── mcp/                  server (the mailbox_* tools, stdio) · http (HTTP, SSE, OpenAPI) · oauth
+├── console/              server (`crosswire ui`) · web/index.html
+├── cli/                  commands (`crosswire …`) · selfhost (`relay init`, stack/) · output
+├── testing/              loopback: an in-process relay and blob server for offline tests
+└── errors.py             NostrError, the root of every error raised on purpose
+skills/nostr-mailbox/     SKILL.md and scripts/nostr_mailbox.py, a launcher for ../../src
+tests/                    the pytest suite, one file per area
+scripts/sync_plugin.py    harness manifests from plugin.json; --install for each harness
+deploy/nostr-relay/       a self-hosted relay: Compose, Kubernetes, relay.yaml
+docs/                     CLI reference, protocol and ACLs, self-hosting, client setup
+```
+
+The flat imports of earlier releases (`nostr_mailbox.relay`, `nostr_mailbox.keyring`,
+`nostr_mailbox.loopback`, …) still work: each is the module it moved to
+(`src/nostr_mailbox/_compat.py`).
+
 ## Documentation map
 
 - [CLI reference](docs/cli-reference.md) · From the first invite to a verified handoff.

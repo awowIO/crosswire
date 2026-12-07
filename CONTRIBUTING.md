@@ -30,8 +30,9 @@ NOSTR_MAILBOX_NCLI_BIN=/path/to/ncli uv run --extra nostr pytest -q
 
 ## Prepare a pull request
 
-- Change Python code in `skills/nostr-mailbox/nostr_mailbox/`. Exercise the public entry
-  point when a change affects what a seat sends, receives or stores.
+- Change Python code in `src/nostr_mailbox/`, in the subpackage the README's repository
+  map names. Exercise the public entry point when a change affects what a seat sends,
+  receives or stores.
 - Edit `plugin.json` when plugin metadata changes. Regenerate its manifests and check
   the result with the commands below.
 - When changing a CLI command, update the reader-facing examples and the agent skill.

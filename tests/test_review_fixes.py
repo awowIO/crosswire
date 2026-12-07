@@ -41,7 +41,7 @@ from nostr_mailbox.identity import IdentityError, create_identity, load_identity
 from nostr_mailbox.keyring import KeyRing
 
 REPO = Path(__file__).resolve().parents[1]
-SKILL = REPO / "skills/nostr-mailbox"
+SRC = REPO / "src"
 WAIT = 5.0              # the suite's convention: a witness that passes never waits this long
 ENV = (cli.TRUST_ENV, cli.IDENTITY_ENV, cli.SEAT_ENV, "NOSTR_MAILBOX_HOME")
 
@@ -413,7 +413,7 @@ def _serve_signer(home: Path, *argv) -> tuple[dict, str]:
         [sys.executable, "-m", "nostr_mailbox", "--home", str(home), *argv, "signer", "serve",
          "--socket", str(short / "s.sock"), "--role", "seat"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        env={**{k: v for k, v in os.environ.items() if k not in ENV}, "PYTHONPATH": str(SKILL)})
+        env={**{k: v for k, v in os.environ.items() if k not in ENV}, "PYTHONPATH": str(SRC)})
     try:
         up = json.loads(proc.stdout.readline())
     finally:
@@ -533,7 +533,7 @@ def test_the_skill_installer_copies_through_no_symlink_and_finds_pi_where_it_is_
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (agent / "skills/nostr-mailbox").mkdir(parents=True)
-    (agent / "skills/nostr-mailbox/nostr_mailbox").symlink_to(elsewhere)
+    (agent / "skills/nostr-mailbox/src").symlink_to(elsewhere)
     refused = install()
     assert refused.returncode != 0 and "refusing to copy through a symlink" in refused.stderr
     assert list(elsewhere.iterdir()) == [], "nothing was written through the link"

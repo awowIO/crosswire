@@ -57,15 +57,62 @@ def test_the_wheel_built_from_the_sdist_carries_the_package(tmp_path):
                    scripts.split("[console_scripts]\n", 1)[1].strip().splitlines())
     assert console == {"nostr-mailbox": "nostr_mailbox.cli:main",
                        "crosswire": "nostr_mailbox.cli:main"}
-    package = ROOT / "skills/nostr-mailbox/nostr_mailbox"
-    # the modules, the console page `ui.py` serves (web/index.html), and the Compose
-    # stack `relay init` writes (stack/compose.yaml, Caddyfile, relay.yaml)
-    modules = sorted(p.name for pattern in ("*.py", "web/*", "stack/*")
-                     for p in package.glob(pattern))
-    assert sorted(n.split("/")[-1] for n in sdist
-                  if "/skills/nostr-mailbox/nostr_mailbox/" in n) == modules
-    assert sorted(n.split("/")[-1] for n in wheel if n.startswith("nostr_mailbox/")) == modules
+    package = ROOT / "src/nostr_mailbox"
+    # every file by its path in the package: the modules of each subpackage, the page
+    # console/server.py serves (console/web/index.html), and the Compose stack `relay
+    # init` writes (cli/stack/compose.yaml, Caddyfile, relay.yaml)
+    files = sorted(p.relative_to(package).as_posix() for p in package.rglob("*")
+                   if p.is_file() and "__pycache__" not in p.parts)
+    assert {"cli/stack/relay.yaml", "console/web/index.html", "crypto/secp256k1.py",
+            "mcp/server.py", "protocol/relay.py", "storage/spool.py",
+            "testing/loopback.py"} <= set(files)
+    assert sorted(n.split("/src/nostr_mailbox/", 1)[1] for n in sdist
+                  if "/src/nostr_mailbox/" in n) == files
+    assert sorted(n.removeprefix("nostr_mailbox/") for n in wheel
+                  if n.startswith("nostr_mailbox/")) == files
     assert {n.split("/")[0] for n in wheel} == {"nostr_mailbox", "nostr_mailbox-0.1.0.dist-info"}
+
+
+def test_the_flat_names_of_the_01_layout_are_the_modules_they_moved_to(monkeypatch):
+    """Downstream callers (the crosswire gateway) import `nostr_mailbox.relay`,
+    `.keyring`, `.loopback`, … and patch `cli`: each flat name is the very module it
+    moved to, never a copy, and `cli` / `mcp` stand for `cli.commands` / `mcp.server`,
+    a patch through them included. `import nostr_mailbox` loads none of it, and the
+    launcher's `spool` path loads no relay, crypto, MCP or CLI code."""
+    import importlib
+
+    import nostr_mailbox
+    from nostr_mailbox import _compat, cli, mcp
+    from nostr_mailbox.cli import commands
+    from nostr_mailbox.mcp import server
+
+    for flat, moved in _compat.MOVED.items():
+        module = importlib.import_module(f"nostr_mailbox.{flat}")
+        assert module is importlib.import_module(f"nostr_mailbox.{moved}"), flat
+        assert module.__spec__.name == f"nostr_mailbox.{moved}", "its own spec, kept"
+        assert getattr(nostr_mailbox, flat) is module
+    assert (cli.main, cli.build_parser, mcp.call_tool) == (
+        commands.main, commands.build_parser, server.call_tool)
+    for name in nostr_mailbox.__all__:
+        assert getattr(nostr_mailbox, name) is not None, name
+
+    monkeypatch.setattr(cli, "_write_trust_file", "patched")
+    monkeypatch.setattr(mcp, "PAGE_ROWS", -1)
+    assert (commands._write_trust_file, server.PAGE_ROWS) == ("patched", -1)
+    monkeypatch.undo()
+    assert callable(commands._write_trust_file) and server.PAGE_ROWS > 0
+
+    probe = ("import sys; sys.path.insert(0, sys.argv[1]); import nostr_mailbox; "
+             "print(*sorted(sys.modules)); from nostr_mailbox.storage import spool; "
+             "print(*sorted(sys.modules))")
+    done = subprocess.run([sys.executable, "-I", "-S", "-c", probe, str(ROOT / "src")],
+                          capture_output=True, text=True, check=True)
+    bare, fast = ({n for n in line.split() if n.startswith("nostr_mailbox")}
+                  for line in done.stdout.splitlines())
+    assert bare == {"nostr_mailbox", "nostr_mailbox._compat"}
+    assert not {n for n in fast if n.startswith(("nostr_mailbox.crypto", "nostr_mailbox.protocol",
+                                                 "nostr_mailbox.mcp", "nostr_mailbox.console",
+                                                 "nostr_mailbox.cli.commands"))}
 
 
 def test_the_hooks_say_nothing_until_a_spooled_message_is_due(tmp_path):
