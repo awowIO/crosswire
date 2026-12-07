@@ -2188,8 +2188,10 @@ def _browser(tmp_path, page_url, *, read_clipboard=False):
     if chrome is None:
         pytest.skip("Chromium is needed for the browser admission witness")
     profile = tmp_path / "chromium"
+    linux_flags = ["--no-sandbox", "--disable-dev-shm-usage"] if sys.platform == "linux" else []
     with subprocess.Popen([chrome, "--headless", "--disable-gpu", "--no-first-run",
                            "--no-default-browser-check", "--disable-background-networking",
+                           *linux_flags,
                            "--remote-debugging-port=0", f"--user-data-dir={profile}", page_url],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as browser:
         try:
