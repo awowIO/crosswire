@@ -2169,8 +2169,8 @@ class ConsoleRelay(LoopbackRelay):
             super()._http(sock, request)
 
 
-def _until(read):
-    deadline = time.monotonic() + 12
+def _until(read, timeout: float = 12):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if value := read():
             return value
@@ -2197,7 +2197,9 @@ def _browser(tmp_path, page_url, *, read_clipboard=False):
         try:
             port_file = profile / "DevToolsActivePort"
             # Chromium creates the file, then writes it: wait for the port, not the file
-            port = _until(lambda: port_file.is_file() and port_file.read_text().split())[0]
+            port = _until(
+                lambda: port_file.is_file() and port_file.read_text().split(), timeout=30
+            )[0]
             with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=WAIT) as res:
                 target = next(t for t in json.load(res) if t["type"] == "page")
             sock = ws.connect(target["webSocketDebuggerUrl"], timeout_s=WAIT)
