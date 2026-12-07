@@ -2199,7 +2199,7 @@ def _browser(tmp_path, page_url, *, read_clipboard=False):
     linux_flags = ["--no-sandbox", "--disable-dev-shm-usage"] if sys.platform == "linux" else []
     with subprocess.Popen([chrome, "--headless", "--disable-gpu", "--no-first-run",
                            "--no-default-browser-check", "--disable-background-networking",
-                           *linux_flags,
+                           *linux_flags, "--use-mock-keychain",  # isolate Chrome on macOS
                            "--remote-debugging-port=0", f"--user-data-dir={profile}", page_url],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as browser:
         try:
@@ -3432,6 +3432,9 @@ def test_the_page_signs_in_once_keeps_its_session_and_a_restart_asks_for_a_new_l
         assert js(kept) is None and js("document.cookie") == ""
         assert "one-time sign-in link" in js("document.querySelector('#console-sign-in')"
                                               ".innerText")
+        js("document.querySelector('.chapters [data-id=self-hosting]').click()")
+        js("document.querySelector('main [data-act=scenario][data-id=bridge]').click()")
+        assert js("document.activeElement.matches('[data-id=bridge][aria-pressed=true]')")
 
         first = ws.server.sign_in_url()
         navigate(first)

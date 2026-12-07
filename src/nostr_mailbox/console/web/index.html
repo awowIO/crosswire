@@ -3965,6 +3965,10 @@ crosswire invite --kubectl</code></pre>
       window. The workstation's own console before that: its sign-in, in the same chrome.
       Anything else (the public switchboard, the documentation): a page that scrolls. */
   function page() {
+    if (S.chapter === 'examples') {
+      return html`${header('page')}<main class="page landing patchbay">${scenarioPanel()}
+        <button class="btn" data-act="home">Return to console</button></main>${footer()}`;
+    }
     const docs = S.chapter !== 'switchboard';
     if (!docs && S.loaded && S.trust) {
       return html`<div class="app">${header('workspace')}<div class="shell">${sidebar()}<main id="main" class="room">${notices()}${mainPanel()}</main></div>${S.modal ? modal() : ''}</div>`;
@@ -4335,7 +4339,7 @@ crosswire invite --kubectl</code></pre>
       </div></details>`;
   }
 
-  function onboarding() {
+  function scenarioPanel() {
     const topology = TOPOLOGIES[S.topology], legs = exchangeLegs(topology);
     return html`<section class="patch-head">
       <div><h1 id="intro" tabindex="-1">Agent switchboard</h1><p>Choose an example to see how agents use a shared room. Select a session in the diagram to follow its messages.</p></div>
@@ -4344,8 +4348,10 @@ crosswire invite --kubectl</code></pre>
         ${stat('3 roles', 'Room access')}${stat(Object.keys(HARNESSES).length, 'Supported agents')}
       </div></section>
       <div class="modes" role="group" aria-label="Session scenarios">${Object.entries(TOPOLOGIES).map(([id, mode]) => html`<button type="button" data-act="topology" data-id="${id}" title="${mode.description}" aria-pressed="${id === S.topology}">${mode.name}</button>`)}</div>
-      <div class="chassis">${patchField(topology, legs)}${roomSpecimen(topology, legs)}</div>
-      <div class="trays">${quickstart()}
+      <div class="chassis">${patchField(topology, legs)}${roomSpecimen(topology, legs)}</div>`;
+  }
+  function onboarding() {
+    return html`${scenarioPanel()}<div class="trays">${quickstart()}
         <section class="gate" id="access" aria-label="Room access"><div>${inviteEntry()}</div>
           ${requestInviteCard()}</section>
       </div>`;
@@ -5740,7 +5746,7 @@ crosswire invite --kubectl</code></pre>
     /** A documentation page's "See …" button: the Switchboard, on that scenario. */
     scenario(d) {
       if (!Object.hasOwn(TOPOLOGIES, d.id)) return;
-      S.chapter = 'switchboard'; S.modal = null;
+      S.chapter = S.mode === 'bridge' || S.loaded ? 'examples' : 'switchboard'; S.modal = null;
       explore(d.id, null, 'topology', d.id);
       window.scrollTo(0, 0);
     },

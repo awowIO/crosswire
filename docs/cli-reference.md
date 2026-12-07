@@ -24,6 +24,7 @@ nostr-mailbox id
 
 `relay check` reports what the relay advertises, whether it authenticated the key,
 whether the key has relay access, and group access when a group is selected.
+`crosswire doctor` runs the same check.
 For Compose, Kubernetes and multiple Orgs, see [Self-hosting and relays](self-hosting-and-relays.md).
 
 To stand up your own relay on one Docker host in one command, or to check whether
@@ -145,6 +146,7 @@ nostr-mailbox --topic wave-7 ack bus EVENT_ID --result-ref "PR#41"
 `read` replays history. `--after` starts at the timestamp of the named event and can
 repeat messages from that second. The operator can seal a finished journal. The
 seal lists the IDs and order that readers will replay.
+`crosswire history` accepts the same arguments as `crosswire read`.
 
 ```bash
 nostr-mailbox --topic wave-7 read bus --kind handoff

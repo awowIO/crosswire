@@ -2363,8 +2363,8 @@ def build_parser(prog: str = "nostr-mailbox",
                          f"(default {DEFAULT_WAIT_S:g})")
     sub = ap.add_subparsers(dest="command", required=True)
 
-    def add(parent, name: str, func, text: str):
-        parser = parent.add_parser(name, help=text, description=text)
+    def add(parent, name: str, func, text: str, *, aliases=()):
+        parser = parent.add_parser(name, aliases=aliases, help=text, description=text)
         parser.set_defaults(func=func)
         return parser
 
@@ -2495,6 +2495,7 @@ def build_parser(prog: str = "nostr-mailbox",
                                        "is prompted without echo")
     add(relay, "check", cmd_relay_check,
         "what the relay advertises, and what it lets this key do; exit 1 unless all hold")
+    add(sub, "doctor", cmd_relay_check, "check this persona's relay access (same as relay check)")
     patience = ("how long to wait for the relay (default: the top-level "
                 f"--timeout-seconds, {DEFAULT_WAIT_S:g})")
     p = add(relay, "probe", cmd_relay_probe,
@@ -2580,7 +2581,8 @@ def build_parser(prog: str = "nostr-mailbox",
                         "`whoami --agent` saved for this session, else its codename)")
     session_id(p)
     journal(p)
-    p = add(sub, "read", cmd_read, "replay a topic's history without consuming it")
+    p = add(sub, "read", cmd_read, "replay a topic's history without consuming it",
+            aliases=("history",))
     p.add_argument("topic", nargs="?", default=BUS)
     p.add_argument("--after", help="id of a message already read: everything from its "
                                    "second onward (may repeat, never skips)")
