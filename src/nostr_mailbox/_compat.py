@@ -83,6 +83,8 @@ def install() -> None:
 
 
 _STANDS_FOR: dict[str, str] = {}
+_MISSING = object()
+_SHADOWED: dict[tuple[str, str], list[object]] = {}
 
 
 class _StandIn(ModuleType):
@@ -103,13 +105,30 @@ class _StandIn(ModuleType):
                                      and value.__name__ == f"{self.__name__}.{name}"):
             super().__setattr__(name, value)
         else:
-            setattr(self._main(), name, value)
+            main = self._main()
+            # pytest's monkeypatch inspects `target.__dict__` (not `main.__dict__`), so on undo
+            # it calls `delattr(self, name)` — once per setattr call. Push the previous value on
+            # `main` onto a stack so every undo restores the exact prior value instead of deleting
+            # the original attribute from `main`.
+            _SHADOWED.setdefault((self.__name__, name), []).append(
+                main.__dict__.get(name, _MISSING)
+            )
+            setattr(main, name, value)
 
     def __delattr__(self, name: str) -> None:
         if name in self.__dict__:
             super().__delattr__(name)
+            return
+        main = self._main()
+        key = (self.__name__, name)
+        stack = _SHADOWED.get(key)
+        prev = stack.pop() if stack else _MISSING
+        if stack == []:
+            del _SHADOWED[key]
+        if prev is not _MISSING:
+            setattr(main, name, prev)
         else:
-            delattr(self._main(), name)
+            delattr(main, name)
 
     def __dir__(self) -> list[str]:
         return sorted({*super().__dir__(), *dir(self._main())})
