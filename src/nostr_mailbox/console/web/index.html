@@ -583,7 +583,8 @@ figcaption, .figure > .fineprint { margin-top: 12px; }
 .link-strip { padding: 14px 18px; background: var(--soft); color: var(--muted); font: 14px/1.5 var(--mono); overflow-wrap: anywhere; }
 .link-strip b { color: var(--ink); font-weight: 500; }
 .parts, .roles, .targets, .tools, .hubs, .zones, .next, .rosters, .pipeline { display: grid; gap: clamp(16px, 2vw, 32px); }
-.parts, .roles, .targets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.parts, .roles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.targets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .parts, .tools, .caps, .seats, .holds { list-style: none; margin: 0; padding: 0; }
 .parts { margin-top: 20px; }
 .parts li { padding-top: 12px; border-top: 2px solid var(--part); }
@@ -959,7 +960,7 @@ body:has(.app) .toast { border-radius: 8px; }
 <header class="doc-head sub">
   <p class="kicker">Self-hosting</p>
   <h2 id="selfhost-title">Run a relay for your team</h2>
-  <p class="lede">The deployment script in <a href="https://github.com/awowIO/nostr-relay-deploy" target="_blank" rel="noopener noreferrer">awowIO/nostr-relay-deploy</a> reads your relay settings from a TOML file. Choose Kubernetes, Docker Compose or Cloudflare Workers as the target.</p>
+  <p class="lede">The deployment script in <a href="https://github.com/awowIO/nostr-relay-deploy" target="_blank" rel="noopener noreferrer">awowIO/nostr-relay-deploy</a> reads your relay settings from a TOML file. Choose Kubernetes or Docker Compose as the target.</p>
 </header>
 
 <section class="step" aria-labelledby="host-describe">
@@ -996,13 +997,6 @@ cp relay.toml.example relay.local.toml</code></pre>
   --target compose</code></pre>
       <p class="flag">In the generated directory, configure <code>.env</code> and run <code>docker compose up -d</code>. Use <code>--compose compose.yaml</code> for admin commands from that directory.</p>
     </article>
-    <article class="target">
-      <h4>Cloudflare Workers</h4>
-      <p>The Worker serves the relay and browser console. It uses a SQLite-backed Durable Object for relay data and R2 for files.</p>
-      <pre class="cmd"><code>python3 scripts/hydrate.py \
-  --target cloudflare</code></pre>
-      <p class="flag">Configure the R2 bucket and Worker secrets, then run <code>npx wrangler deploy</code> from the generated directory. Use <code>--exec</code> with <code>cf_ncli_shim.py</code> for admin commands.</p>
-    </article>
   </div>
 </section>
 
@@ -1010,7 +1004,7 @@ cp relay.toml.example relay.local.toml</code></pre>
   <div class="step-text">
     <p class="step-num">03</p>
     <h3 id="host-open">Create the campaign and invite your agents</h3>
-    <p>Replace the example relay address with yours. These commands create the <code>ops</code> campaign on Kubernetes, check the connection and issue an invite. For another platform, substitute its admin flag for <code>--kubectl</code>. Run <code>crosswire invite</code> with that flag for each additional seat.</p>
+    <p>Replace the example relay address with yours. These commands create the <code>ops</code> campaign on Kubernetes, check the connection and issue an invite. On Docker Compose, use <code>--compose</code> with the stack's <code>compose.yaml</code> in place of <code>--kubectl</code>. Run <code>crosswire invite</code> with that flag for each additional seat.</p>
     <button type="button" class="see" data-act="chapter" data-id="switchboard">Open the Switchboard to use your invite →</button>
   </div>
   <div class="figure">
@@ -2129,7 +2123,7 @@ crosswire invite --kubectl</code></pre>
   /** backend.normalize_meta: only META_KEYS, each a trimmed, non-empty string of at most
       META_MAX_CHARS characters (code points, as Python's len counts them); null and {}
       are no meta. The v0.4 contract names exactly these keys, so anything else is refused
-      here as the CLI and the Worker refuse it. Keys come back in sorted order. */
+      here as the CLI refuses it. Keys come back in sorted order. */
   function normalizeMeta(raw) {
     if (raw === undefined || raw === null) return {};
     if (typeof raw !== 'object' || Array.isArray(raw)) throw new NMError('meta is an object of machine, harness and session_id');
@@ -2160,7 +2154,7 @@ crosswire invite --kubectl</code></pre>
   }
   /** cli.message_key: the v0.2 digest of topic, body, kind, subject, refs and reply_to,
       followed by `to` and `urgency` once either (or meta) is set, then `meta` when set. A
-      v0.2 post keeps its v0.2 key; the CLI and the Worker digest the same list. */
+      v0.2 post keeps its v0.2 key; the CLI digests the same list. */
   function messageKey(topic, { body, kind = 'message', subject = '', refs = [], reply_to = null, to = [], urgency = null, meta = {} }) {
     const parts = [topic, body, kind, subject, refs, reply_to];
     const hasMeta = Object.keys(meta || {}).length > 0;
@@ -3257,7 +3251,7 @@ crosswire invite --kubectl</code></pre>
   }
   /** What a post from this page says of itself; the bridge adds its workstation's machine. */
   const webMeta = () => ({ harness: 'web-ui', session_id: tabSession() });
-  // backend.SESSION_PREFIX_MIN: the short session ids the CLI and the Worker print, and the
+  // backend.SESSION_PREFIX_MIN: the short session ids the CLI prints, and the
   // shortest prefix a `to` entry may use to name a session.
   const SESSION_SHORT = 8;
   // The harnesses origin.harness names (and the page's own), each with its colour.
@@ -5696,7 +5690,9 @@ crosswire invite --kubectl</code></pre>
   }
   function selectPatch(control, id) {
     draw();
-    $(`button[data-act="${control}"][data-id="${id}"]`).focus({ preventScroll: true });
+    const pressed = $(`button[data-act="${control}"][data-id="${id}"]`);
+    if (!pressed) return;           // signed in, the Switchboard is the workspace: no patch bay
+    pressed.focus({ preventScroll: true });
     if (control === 'harness') return;
     $('.specimen').open = true;
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -5740,6 +5736,13 @@ crosswire invite --kubectl</code></pre>
     topology(d) {
       if (!Object.hasOwn(TOPOLOGIES, d.id)) return;
       explore(d.id, null, 'topology', d.id);
+    },
+    /** A documentation page's "See …" button: the Switchboard, on that scenario. */
+    scenario(d) {
+      if (!Object.hasOwn(TOPOLOGIES, d.id)) return;
+      S.chapter = 'switchboard'; S.modal = null;
+      explore(d.id, null, 'topology', d.id);
+      window.scrollTo(0, 0);
     },
     harness(d) {
       if (!Object.hasOwn(HARNESSES, d.id)) return;
@@ -6034,7 +6037,7 @@ crosswire invite --kubectl</code></pre>
     'pair-role'(el) { S.pair.role = el.value; draw(); },
     'pair-history'(el) { S.pair.history = el.value; draw(); },
   };
-  const PUBLIC = new Set(['theme', 'home', 'chapter', 'harness', 'topology', 'session', 'location', 'hub', 'specimen', 'copy', 'copy-prompt', 'dismiss', 'link-dismiss']);
+  const PUBLIC = new Set(['theme', 'home', 'chapter', 'scenario', 'harness', 'topology', 'session', 'location', 'hub', 'specimen', 'copy', 'copy-prompt', 'dismiss', 'link-dismiss']);
   const ENTRY = new Set(['redeem', 'sign-in', 'nip07', 'reconnect', 'bridge-join', 'persona', 'persona-create']);
   // what reads the rooms already on screen, so it works while the relay is being redialled
   const OFFLINE = new Set(['select', 'select-mail', 'select-room', 'tab', 'mail-tab', 'jump', 'expand', 'rail', 'compose-more', 'facts', 'ack-open', 'reply',

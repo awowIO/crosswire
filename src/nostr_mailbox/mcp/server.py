@@ -211,10 +211,9 @@ INSTRUCTIONS = (
 # JSON escaping and envelope included, so no request is larger: a line, a header block
 # or a Content-Length body over it is refused unread. A batch is one frame.
 MAX_FRAME_BYTES = MAX_MESSAGE_BYTES
-# The v0.2 contract's page and wait bounds, shared word for word with the Cloudflare
-# Worker's MCP so an agent meets one contract on either. They are the audit's, not this
-# file's: v0.1 returned whole journals, and 105 of 121 history reads spilled to a file
-# (median 48.6 KB, p95 550 KB) and cost a turn each to read back. 24 KiB keeps a page
+# The v0.2 contract's page and wait bounds. They are the audit's, not this file's: v0.1
+# returned whole journals, and 105 of 121 history reads spilled to a file (median
+# 48.6 KB, p95 550 KB) and cost a turn each to read back. 24 KiB keeps a page
 # well inside what a host shows inline, and still holds one whole row of the largest
 # event the campaign sends (16,384 bytes) with room for its escaping; a row larger than
 # the page is sent whole, alone. A watch waits 0 seconds unless asked, at most 30.

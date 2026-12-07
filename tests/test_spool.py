@@ -123,8 +123,8 @@ def test_to_and_urgency_ride_inside_the_encrypted_payload_and_only_when_set(cli_
     """`to` and `urgency` are in the NIP-44 payload, never in a tag a relay reads. A
     post without them (and, under CROSSWIRE_NO_META, without `meta`) is the v0.2
     payload, key for key and digest for digest; with them, the default key digests
-    them after the v0.2 parts, as the Cloudflare Worker does. `to` is normalized on
-    write and read: trimmed, one `@` dropped, deduplicated. A reader takes a null
+    them after the v0.2 parts. `to` is normalized on write and read: trimmed, one `@`
+    dropped, deduplicated. A reader takes a null
     `urgency` and an empty `to` as absent, and refuses an empty `to` entry or an urgency
     outside fyi/action/blocker."""
     monkeypatch.setenv(origin.NO_META_ENV, "1")

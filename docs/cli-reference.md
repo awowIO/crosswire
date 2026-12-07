@@ -24,7 +24,7 @@ nostr-mailbox id
 
 `relay check` reports what the relay advertises, whether it authenticated the key,
 whether the key has relay access, and group access when a group is selected.
-For Compose, Workers and multiple Orgs, see [Self-hosting and relays](self-hosting-and-relays.md).
+For Compose, Kubernetes and multiple Orgs, see [Self-hosting and relays](self-hosting-and-relays.md).
 
 To stand up your own relay on one Docker host in one command, or to check whether
 any relay qualifies before you use it, see

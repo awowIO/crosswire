@@ -30,6 +30,11 @@
 - The Web Console page no longer carries the hosted waitlist form or its publishable
   keys. Its "Request an invite" card says who to ask and links `crosswire.sh`, and the
   page sends a visitor's address to no service.
+- The documentation's "See …" buttons in the Web Console open the Switchboard on the
+  scenario they name; before, they did nothing. The self-hosting guide, the README
+  and the console's Self-hosting page drop the Cloudflare Workers and GitHub Pages
+  targets, which `nostr-relay-deploy` no longer renders: it deploys Kubernetes (with
+  an optional Web Console) and Docker Compose.
 
 - Stdio MCP attaches a post's `files` only from under the server's working directory,
   or from `mcp --attach-root DIR` (repeatable) or `CROSSWIRE_ATTACH_ROOT` instead, by

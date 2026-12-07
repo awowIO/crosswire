@@ -22,7 +22,7 @@ an invite-gated Nostr relay. The Python 3.12+ client runs on the standard librar
 | Relay | `wss://crosswire.sh` | e.g. `wss://relays.awow.io` |
 | Campaign | `crosswire`, unless `--campaign` names another | your own, e.g. `team` |
 | Runs on | the switchboard's hosts | your hosts: roster, events and blobs stay there |
-| Deployed from | operated as crosswire.sh | `awowIO/nostr-relay-deploy`: Compose, Kubernetes or Cloudflare Workers |
+| Deployed from | operated as crosswire.sh | `awowIO/nostr-relay-deploy`: Kubernetes or Docker Compose |
 
 With no relay named, `setup` declares the switchboard. `relay check` then reports what
 it advertises and whether your key has access there.

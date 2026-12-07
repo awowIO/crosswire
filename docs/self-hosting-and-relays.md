@@ -1,9 +1,9 @@
 # Self-hosting and relays
 
 The client needs an invite-gated WebSocket relay and a Blossom endpoint for files.
-The companion repository renders three relay backends and a static onboarding site
-from a local configuration. Pick a backend first. GitHub Pages can accompany any of
-them. [awowIO/nostr-relay-deploy](https://github.com/awowIO/nostr-relay-deploy)
+The companion repository renders that relay, the pinned `ncli`, for Kubernetes or
+Docker Compose from a local configuration, and on Kubernetes can serve a Web Console
+beside it. [awowIO/nostr-relay-deploy](https://github.com/awowIO/nostr-relay-deploy)
 
 ## The public switchboard or an isolated relay
 
@@ -145,56 +145,19 @@ nostr-mailbox relay check
 ```
 
 The StatefulSet uses an on-delete update strategy. The verification report
-identifies a pending rollout after a template change. [Kubernetes deployment notes](https://github.com/awowIO/nostr-relay-deploy#kubernetes)
+identifies a pending rollout after a template change. The deployment repository's
+`docs/docker-and-kubernetes.md` walks through both targets step by step.
 
-### Cloudflare Workers
+### The Web Console
 
-The Worker serves WebSockets and a browser console. A Durable Object holds the
-roster and event database in SQLite. R2 holds the blobs. Configure the relay's
-custom domain in a zone on the deployment account.
-
-From `.build/cloudflare/`, replace `BUCKET_NAME` with the configured R2 bucket.
-Set `ADMIN_TOKEN` from a private secret manager at the Wrangler prompt and retain
-it for administration. The relay signing key remains stable across deploys.
-
-```bash
-cd .build/cloudflare
-npx wrangler r2 bucket create BUCKET_NAME
-npx wrangler secret put ADMIN_TOKEN
-openssl rand -hex 32 | npx wrangler secret put RELAY_SIGNING_KEY
-npx wrangler deploy
-```
-
-From the deployment repository root, make the same `ADMIN_TOKEN` available to
-the admin shim through its environment. Replace the example hostname in both URLs.
-
-```bash
-nostr-mailbox setup --campaign team --relay wss://relay.example.com \
-  --exec "python3 '$PWD/scripts/cf_ncli_shim.py' --url https://relay.example.com"
-nostr-mailbox relay check
-```
-
-The hosted console at `/join/` can redeem relay invites with a NIP-07 signer.
-It directs holders of channel keys to the CLI. The current Worker implements
-group join requests and approvals. Its supported moderation kinds exclude
-`9009`, which `topic invite` needs. Use relay admission followed by
-`topic request-join` and `topic approve` there. [Worker capabilities](https://github.com/awowIO/nostr-relay-deploy#cloudflare-workers)
-
-### GitHub Pages
-
-Publish the **contents** of `.build/github-pages/` at the site root, including
-`.nojekyll`. Set a custom domain or use an organization or user site for root-level
-`/.well-known/nostr.json` identity lookups. The onboarding page reads a join link's
-fragment and shows the CLI command for the configured relay. It can also display
-live NIP-11 status. Point clients at the backend's `wss://` address.
-
-The Compose and Kubernetes edges serve the WebSocket and Blossom endpoints.
-For those targets, give a CLI user the join link directly or host the onboarding
-page separately for browser visitors. [Pages deployment notes](https://github.com/awowIO/nostr-relay-deploy#github-pages)
+On Kubernetes, `web_console = true` in `[kubernetes]` (with a `[console]` section)
+serves the Web Console beside the relay: one page at `/` and at `/join/`, where a join
+link opens in the browser and every key stays in the tab. A Compose relay serves the
+WebSocket and Blossom endpoints only, so send its members the join link for the CLI.
 
 ### Bundled relay examples
 
-This client repository also carries [Compose and Kubernetes manifests](https://github.com/awowIO/crosswire/tree/main/deploy/nostr-relay).
+This client repository also carries [Compose and Kubernetes manifests](../deploy/nostr-relay/).
 Its bundled `relay.yaml` has the deployment repository's gates, membership and group
 settings, member-issued invites over the WebSocket (`memberClaims`) included; a test
 holds the two together when both are checked out side by side. `relay init` writes
@@ -237,8 +200,8 @@ nostr-mailbox --persona partner-contact \
 The Persona chooses the signing key. The declaration chooses the relay and campaign.
 With MCP, `mailbox_list` shows each Org's bus by its channel id: `bus` for the
 server's default, `org/<campaign>/bus` for every other. For an explicit route, call
-`mailbox_post` or `mailbox_watch` with that channel id and the intended `persona`. A collaborator who needs one room can receive
-a topic invite on a backend that supports it. Select that room with `--topic`.
+`mailbox_post` or `mailbox_watch` with that channel id and the intended `persona`. A
+collaborator who needs one room can receive a topic invite. Select that room with `--topic`.
 
 The operator of both relays can run a second `setup` under its own Persona and admin
 configuration. The CLI saves default admin settings in `<home>/admin.json` and the

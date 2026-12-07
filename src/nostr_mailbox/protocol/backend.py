@@ -90,7 +90,7 @@ REPLY_REF = re.compile(r"^[0-9a-f]{8,64}$")
 COMPACTION_MAX_ITEMS = 5
 COMPACTION_MAX_AGE_HOURS = 48.0
 # The v0.4 contract's shortest `to` entry that names a session by a prefix of its id:
-# the length of the short ids this client and the Worker print.
+# the length of the short ids this client prints.
 SESSION_PREFIX_MIN = 8
 
 

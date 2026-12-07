@@ -309,6 +309,17 @@ def test_the_page_is_one_self_contained_full_width_html_file():
     assert "nm-bridge" not in page, "no slot of the page is a place for a credential"
 
 
+def test_every_control_on_the_page_has_a_handler():
+    """Each `data-act` the page writes names a key of its `acts`: a control without one
+    does nothing when pressed, as the documentation's "See …" buttons once did."""
+    page = PAGE.read_text()
+    start = page.index("  const acts = {")
+    acts = page[start:page.index("\n  };", start)]
+    handlers = set(re.findall(r"^    (?:async )?'?([a-z][\w-]*)'?\s*[(,]", acts, re.M))
+    named = set(re.findall(r"""data-act=["']([a-z][\w-]*)["']""", page))
+    assert "scenario" in named and not named - handlers, sorted(named - handlers)
+
+
 def test_readme_and_console_maps_share_the_same_artwork():
     landmarks = {
         "enrollment-flow": ("1. Create Channel & Local Pool", "2. Invite Bob + Bob's Pool",
@@ -2559,8 +2570,20 @@ def test_public_harness_switcher_and_docs_chapters(tmp_path):
                 assert js("document.querySelector('.fig').getBoundingClientRect().height > 0")
             else:
                 assert js("[...document.querySelectorAll('.target h4')].map(e=>e.textContent)") == [
-                    "Kubernetes", "Docker Compose", "Cloudflare Workers"]
+                    "Kubernetes", "Docker Compose"]
                 assert "crosswire setup --relay" in main_text and "crosswire invite" in main_text
+            # each "See …" button opens the Switchboard on the scenario it names
+            see = "[...document.querySelectorAll('main [data-act=scenario]')]"
+            scenarios = js(f"{see}.map(b=>b.dataset.id)")
+            assert scenarios, chapter
+            for index, scenario in enumerate(scenarios):
+                js(f"{see}[{index}].click()")
+                assert js("document.querySelector('.chapters [aria-current=page]')"
+                          ".dataset.id") == "switchboard"
+                assert js("document.querySelector('[data-act=topology][aria-pressed=true]')"
+                          ".dataset.id") == scenario
+                assert js("document.activeElement.dataset.id") == scenario
+                js(f"document.querySelector('.chapters [data-id={chapter}]').click()")
             js("document.querySelector('.chapters [data-id=switchboard]').click()")
         assert js("!!document.querySelector('[data-form=redeem]')")
 

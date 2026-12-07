@@ -608,8 +608,8 @@ def message_key(topic: str, message: Message) -> str:
     refs and reply_to, followed by `to`, `urgency` and `meta` written out as far as the
     last one that is set (`to` a list, `[]` when absent; `urgency` null when absent;
     `meta` an object). So a v0.2 post keeps its v0.2 key and a v0.3 post its v0.3 key.
-    The Cloudflare Worker's MCP digests the same list, so one post through either says
-    it once."""
+    The Web Console's `messageKey` digests the same list, so one post through either
+    says it once."""
     parts = [topic, message.body, message.kind, message.subject, message.refs,
              message.reply_to]
     if message.to or message.urgency is not None or message.meta:
