@@ -12,9 +12,14 @@ that delivers an event failing either check has broken the protocol, and the cli
 raises instead of skipping the frame: a campaign must not keep running against a relay
 that forwards forgeries.
 
-Reads are bounded. A stored page is at most `PAGE_LIMIT` events, a live subscription
-asks for `LIVE_LIMIT` stored event and discards it, and one relay message is at most
-`MAX_MESSAGE_BYTES`. On this relay `limit: 0` means "no limit", so it is never sent.
+Reads are bounded. A stored page is at most `PAGE_LIMIT` events, or the relay's own
+NIP-11 `max_limit` when that is lower; a live subscription asks for `LIVE_LIMIT` stored
+event and discards it, and one relay message is at most `MAX_MESSAGE_BYTES`. On this
+relay `limit: 0` means "no limit", so it is never sent. Writes are bounded the same way:
+an event the relay's advertised `max_message_length` cannot carry is refused here,
+before it is sent. Both limits are read from the relay's NIP-11 document the first time
+a connection needs them, and never guessed: a relay whose document cannot be read is
+not paged or written to.
 
 `RelayAdmin` is the operator's side: thin wrappers over the relay's own admin CLI
 (`ncli relay invites create`, `ncli relay members add|remove`), run wherever that CLI
@@ -26,14 +31,13 @@ import http.client
 import json
 import re
 import secrets
-import ssl
 import subprocess
 import time
 from collections import deque
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from . import ws
+from . import transport, ws
 from .event import (
     DEFAULT_WAIT_S,
     Clock,
@@ -59,7 +63,9 @@ NCLI_CONFIG = "/app/ncli/relay.yaml"    # where the image keeps its config (comp
 # (ncli defaultOutgoingBufferSize), so one page never asks it to queue more than it
 # holds for a client. At the campaign's 16,384-byte event cap a full page is 16 MiB;
 # on the pure-Python backend its signature checks take about a second, 4% of the
-# default wait. The relay itself allows far more (it advertises max_limit 555,555).
+# default wait. The pinned relay allows far more (it advertises max_limit 555,555); a
+# relay that advertises less (strfry and pyramid serve 500) is asked for its own
+# max_limit instead (`page_limit_for`), so a full page is recognised as full.
 PAGE_LIMIT = 1024
 # A live subscription must name a limit: on this relay 0 means "no limit" and replays
 # the topic. One is the smallest request the protocol has; the event it returns is
@@ -70,6 +76,9 @@ LIVE_LIMIT = 1
 # the remainder is the message envelope.
 MAX_MESSAGE_BYTES = 8 * 16_384
 NIP11_ACCEPT = "application/nostr+json"
+# What `["EVENT", <event>]` adds to the serialized event: the part of a relay's
+# max_message_length an event itself cannot use.
+EVENT_ENVELOPE_BYTES = len(dumps(["EVENT", {}]).encode()) - len(dumps({}).encode())
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -104,6 +113,10 @@ class RelayAdminError(RelayError):
     """The relay's admin CLI failed."""
 
 
+class EventTooLargeForRelay(RelayError):
+    """An event the relay's advertised max_message_length cannot carry. Nothing was sent."""
+
+
 # ------------------------------------------------------------------------- NIP-11
 @dataclass(frozen=True)
 class RelayInfo:
@@ -118,13 +131,26 @@ class RelayInfo:
     max_message_length: int | None
     self_pubkey: str | None = None          # NIP-11 `self`: the key the relay signs with
     supported_nips: tuple[int, ...] = ()
+    software: str = ""
+    version: str = ""
 
     @property
     def advertises_private(self) -> bool:
         return self.auth_required and self.membership_required
 
+    def advertises(self, nip: int) -> bool:
+        return nip in self.supported_nips
+
     def to_dict(self) -> dict:
         return {**self.__dict__, "advertises_private": self.advertises_private}
+
+
+def ttl_seconds(ttl: str) -> int:
+    """A relay lifetime as relay.yaml writes it (`168h`, `30m`, `90s`) in seconds."""
+    match = re.fullmatch(r"([1-9][0-9]*)([hms])", ttl)
+    if match is None:
+        raise RelayError(f"{ttl!r} is not a lifetime of hours, minutes or seconds (e.g. 168h)")
+    return int(match[1]) * {"h": 3600, "m": 60, "s": 1}[match[2]]
 
 
 def http_origin(url: str) -> tuple[str, str, int | None, str]:
@@ -141,18 +167,16 @@ def http_origin(url: str) -> tuple[str, str, int | None, str]:
 
 
 def fetch_info(url: str, *, timeout_s: float = DEFAULT_WAIT_S,
-               allow_cleartext: bool = False) -> RelayInfo:
+               allow_cleartext: bool = False, vpn_only: bool = False,
+               relay_pubkey: str | None = None) -> RelayInfo:
     """The relay's NIP-11 document, read over HTTP from the same address clients dial."""
     scheme, host, port, path = http_origin(url)
     if scheme == "http" and not allow_cleartext and not ws.is_loopback(host):
         raise ws.CleartextRefused(
             f"{url} is cleartext to a host that is not loopback; use wss://, or declare "
             "allow_cleartext for a relay reached over a private cluster network")
-    if scheme == "https":
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout_s,
-                                           context=ssl.create_default_context())
-    else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    conn = transport.http_connection(scheme, host, port, timeout_s, vpn_only=vpn_only,
+                                     loopback_only=scheme == "http" and not allow_cleartext)
     try:
         with contextlib.closing(conn):
             conn.request("GET", path, headers={"Accept": NIP11_ACCEPT})
@@ -178,7 +202,13 @@ def fetch_info(url: str, *, timeout_s: float = DEFAULT_WAIT_S,
         return limits[name] if type(limits.get(name)) is int else None
 
     own = document.get("self")
+    if relay_pubkey is not None and own != relay_pubkey:
+        raise RelayProtocolError("NIP-11 self key does not match the pinned relay_pubkey")
     nips = document.get("supported_nips")
+
+    def text(name: str) -> str:
+        return document[name] if isinstance(document.get(name), str) else ""
+
     return RelayInfo(url=url, name=str(document.get("name", "")),
                      auth_required=limits.get("auth_required") is True,
                      membership_required=limits.get("membership_required") is True,
@@ -186,7 +216,60 @@ def fetch_info(url: str, *, timeout_s: float = DEFAULT_WAIT_S,
                      max_message_length=count("max_message_length"),
                      self_pubkey=own if isinstance(own, str) and _HEX64.fullmatch(own) else None,
                      supported_nips=tuple(n for n in nips if type(n) is int)
-                     if isinstance(nips, list) else ())
+                     if isinstance(nips, list) else (),
+                     software=text("software"), version=text("version"))
+
+
+def page_limit_for(max_limit: int | None) -> int:
+    """The events to ask for in one stored page of a relay that advertises `max_limit`:
+    `PAGE_LIMIT`, or the relay's own ceiling when that is lower. A page the relay cut
+    short at its ceiling would look like the last page, and paging by second would step
+    over what the cut left out; asked for no more than it serves, a full page is seen
+    as full. A relay that advertises no `max_limit` is asked for `PAGE_LIMIT`."""
+    if max_limit is None:
+        return PAGE_LIMIT
+    if max_limit < 1:
+        raise RelayProtocolError(f"the relay advertises max_limit {max_limit}: a page that "
+                                 "holds no event cannot be read")
+    return min(PAGE_LIMIT, max_limit)
+
+
+def listen_for_challenge(url: str, *, timeout_s: float,
+                         allow_cleartext: bool = False, vpn_only: bool = False) -> dict:
+    """Open one WebSocket to `url`, send nothing, and report whether the relay sends a
+    NIP-42 AUTH challenge before `timeout_s` passes. What else it says first (NOTICEs,
+    anything unexpected) is kept, and the socket is closed. Read-only by construction:
+    no AUTH, REQ or EVENT leaves this side."""
+    started = time.monotonic()
+    deadline = started + timeout_s
+    heard: list[str] = []
+    socket_ = ws.connect(url, timeout_s=timeout_s, allow_cleartext=allow_cleartext,
+                         vpn_only=vpn_only,
+                         max_message_bytes=MAX_MESSAGE_BYTES)
+    try:
+        while True:
+            try:
+                text = socket_.recv_text(deadline)
+            except ws.WebSocketTimeout:
+                return {"challenge_on_connect": False, "waited_seconds": timeout_s,
+                        "heard": heard, "closed_by_relay": False}
+            except ws.WebSocketClosed as exc:
+                return {"challenge_on_connect": False,
+                        "waited_seconds": round(time.monotonic() - started, 3),
+                        "heard": heard, "closed_by_relay": str(exc)}
+            try:
+                message = json.loads(text)
+            except json.JSONDecodeError:
+                heard.append(f"(not JSON) {text[:120]}")
+                continue
+            if (isinstance(message, list) and len(message) == 2 and message[0] == "AUTH"
+                    and isinstance(message[1], str)):
+                return {"challenge_on_connect": True,
+                        "waited_seconds": round(time.monotonic() - started, 3),
+                        "heard": heard, "closed_by_relay": False}
+            heard.append(dumps(message)[:200])
+    finally:
+        socket_.close()
 
 
 # ------------------------------------------------------------------ subscriptions
@@ -250,12 +333,14 @@ class Subscription:
 class RelayClient:
     def __init__(self, url: str, signer: Signer, *, timeout_s: float = DEFAULT_WAIT_S,
                  allow_cleartext: bool = False, clock: Clock = time.time,
-                 auth_url: str | None = None):
+                 auth_url: str | None = None, vpn_only: bool = False,
+                 relay_pubkey: str | None = None):
         """`auth_url` is the URL the relay knows itself by, when that differs from the
         one dialled: a seat inside the cluster dials the Service, and the relay still
         expects its public wss:// URL in the NIP-42 proof."""
         self.url, self.signer, self.timeout_s = url, signer, timeout_s
         self.auth_url = auth_url or url
+        self.vpn_only, self.relay_pubkey = vpn_only, relay_pubkey
         self.allow_cleartext, self.clock = allow_cleartext, clock
         # Relay notices are kept as the first, the latest and a count: enough to
         # diagnose with, and a relay that floods them cannot grow this.
@@ -274,15 +359,19 @@ class RelayClient:
         self._verified_before: dict[str, Event] = {}
         self._challenge: str | None = None
         self._answered: str | None = None
+        self._info: RelayInfo | None = None
 
     # ------------------------------------------------------------------ connection
     def connect(self) -> RelayClient:
         if self._ws is not None:
             raise RelayError(f"already connected to {self.url}")
         self._challenge = self._answered = None     # a challenge belongs to one socket
+        self._info = None                           # and so do the limits it was read under
         self._oks.clear()
         self._awaiting.clear()
-        self._ws = ws.connect(self.url, timeout_s=self.timeout_s,
+        if self.relay_pubkey is not None:
+            self.limits()  # check the pin before disclosing a NIP-42 proof
+        self._ws = ws.connect(self.url, vpn_only=self.vpn_only, timeout_s=self.timeout_s,
                               allow_cleartext=self.allow_cleartext,
                               max_message_bytes=MAX_MESSAGE_BYTES)
         deadline = self._deadline()
@@ -300,6 +389,14 @@ class RelayClient:
             self.close()
             raise
         return self
+
+    def interrupt(self) -> None:
+        """End the connection's reads at once, from any thread: a read blocked on it (a
+        live wait) ends with `WebSocketClosed`, and so does every later one. A cancelled
+        MCP tool call stops its wait this way; the owner's `close` still closes it."""
+        sock = self._ws
+        if sock is not None:
+            sock.interrupt()
 
     def close(self) -> None:
         if self._ws is not None:
@@ -329,6 +426,47 @@ class RelayClient:
 
     def _deadline(self) -> float:
         return time.monotonic() + self.timeout_s
+
+    # ---------------------------------------------------------------- relay limits
+    def limits(self) -> RelayInfo:
+        """The relay's NIP-11 document, read once per connection, the first time a page
+        size or an event cap is needed. Unreadable, it raises: paging under a guessed
+        `max_limit` is how a history loses events without anyone noticing."""
+        if self._info is None:
+            try:
+                info = fetch_info(self.url, timeout_s=self.timeout_s,
+                                  allow_cleartext=self.allow_cleartext, vpn_only=self.vpn_only,
+                                  relay_pubkey=self.relay_pubkey)
+            except RelayError as exc:
+                raise type(exc)(
+                    f"{exc}. Its max_limit and max_message_length bound every page read "
+                    "and every event sent, and are not guessed: nothing was read or "
+                    "sent") from exc
+            page_limit_for(info.max_limit)
+            self._info = info
+        return self._info
+
+    @property
+    def page_limit(self) -> int:
+        """Events asked for in one stored page: `page_limit_for` the relay's max_limit."""
+        return page_limit_for(self.limits().max_limit)
+
+    def event_cap(self, cap: int) -> int:
+        """`cap`, or less when the relay's advertised max_message_length leaves an event
+        less room than that once the `["EVENT", …]` envelope is counted."""
+        length = self.limits().max_message_length
+        return cap if length is None else min(cap, length - EVENT_ENVELOPE_BYTES)
+
+    def _refuse_oversized(self, event: Event) -> None:
+        length = self.limits().max_message_length
+        size = event.wire_bytes
+        if length is not None and size + EVENT_ENVELOPE_BYTES > length:
+            raise EventTooLargeForRelay(
+                f"event {event.id[:12]}… (kind {event.kind}) is {size:,} bytes, and "
+                f"{self.url} advertises max_message_length {length:,}, which leaves "
+                f"{length - EVENT_ENVELOPE_BYTES:,} bytes for an event once the "
+                f"{EVENT_ENVELOPE_BYTES}-byte EVENT envelope is counted; nothing was "
+                "sent. Upload the body as a blob and send its sha256")
 
     def _send(self, message: list) -> None:
         if self._ws is None:
@@ -441,8 +579,11 @@ class RelayClient:
         return event
 
     def publish(self, event: Event) -> str:
-        """Send one event and return the relay's OK message. `RelayRejected` if refused."""
+        """Send one event and return the relay's OK message. `RelayRejected` if refused,
+        `EventTooLargeForRelay` (before anything is sent) if the relay's advertised
+        max_message_length cannot carry it."""
         self._ready()
+        self._refuse_oversized(event)
         self._send(["EVENT", event.to_dict()])
         return self._await_ok(event.id, f"event {event.id[:12]}… (kind {event.kind})",
                               written=True)
@@ -473,30 +614,34 @@ class RelayClient:
     def query_all(self, flt: dict) -> list[Event]:
         """Every stored event matching `flt`, oldest first, or `HistoryTruncated`.
 
-        Pages of `PAGE_LIMIT` walk backwards with `until`, which is inclusive: each
-        page re-reads the boundary second and duplicates are dropped by id. A page that
-        is full and lies inside one second is the case paging by second cannot get
-        past, and it raises instead of returning a history with a hole in it. One
-        limit of this check: a relay that silently serves fewer than `PAGE_LIMIT` per
-        page could hide such a second. `relay check` compares the relay's advertised
-        `max_limit` with `PAGE_LIMIT` for that reason."""
+        Pages of `page_limit` (`PAGE_LIMIT`, or the relay's advertised `max_limit` when
+        lower) walk backwards with `until`, which is inclusive: each page re-reads the
+        boundary second and duplicates are dropped by id. A page that is full and lies
+        inside one second is the case paging by second cannot get past, and it raises
+        instead of returning a history with a hole in it. One limit of this check: a
+        relay that silently serves fewer than it advertises per page could hide such a
+        second. Nothing on the client can see that; `relay probe` flags a relay that
+        advertises no `max_limit` at all."""
+        limit = self.page_limit
         self._verified_before, self._verified = self._verified, {}
         seen: dict[str, Event] = {}
         until: int | None = None
         while True:
-            page = self.query({**flt, "limit": PAGE_LIMIT,
+            page = self.query({**flt, "limit": limit,
                                **({} if until is None else {"until": until})})
-            if len(page) > PAGE_LIMIT:
-                raise RelayProtocolError(f"{self.url} answered a REQ for {PAGE_LIMIT} events "
+            if len(page) > limit:
+                raise RelayProtocolError(f"{self.url} answered a REQ for {limit} events "
                                          f"with {len(page)}")
             if not page:
                 return order(seen.values())
             stamps = [event.created_at for event in page]
-            if len(page) == PAGE_LIMIT and min(stamps) == max(stamps):
+            if len(page) == limit and min(stamps) == max(stamps):
                 raise HistoryTruncated(
-                    f"{self.url} holds {PAGE_LIMIT} or more matching events inside the "
-                    f"single second {min(stamps)}. A relay pages by second, so the rest of "
-                    "that second cannot be reached, and a partial history is not returned")
+                    f"{self.url} holds {limit} or more matching events inside the single "
+                    f"second {min(stamps)} (pages of {limit}: "
+                    f"{'its advertised max_limit' if limit < PAGE_LIMIT else 'PAGE_LIMIT'}). "
+                    "A relay pages by second, so the rest of that second cannot be "
+                    "reached, and a partial history is not returned")
             fresh = [event for event in page if event.id not in seen]
             seen.update((event.id, event) for event in fresh)
             until = min(stamps) if fresh else min(stamps) - 1
@@ -522,6 +667,7 @@ class RelayClient:
         if len(codes) != 1 or not codes[0]:
             raise RelayProtocolError(f"{self.url} sent a kind {INVITE_REQUEST_KIND} event "
                                      "without exactly one claim tag")
+        relay_pubkey = self.relay_pubkey or relay_pubkey
         if relay_pubkey is not None and event.pubkey != relay_pubkey:
             raise RelayProtocolError(
                 f"the invite was signed by {event.pubkey[:12]}…, not by the relay key "

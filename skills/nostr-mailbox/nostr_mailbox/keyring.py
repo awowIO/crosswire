@@ -26,7 +26,8 @@ created the topic) wraps its whole ring to itself after every change, with the
 `registry` it keeps beside the keys, so the ring survives the loss of this machine.
 
 On disk: `<home>/keyrings/<persona>/<topic>.json`, mode 0600 in a 0700 directory,
-written whole or not at all, refused when anyone else can read it. A ring belongs to one
+written whole or not at all, refused when anyone else can read it, and sealed under the
+home's OS-held key when the home declares a vault (`vault`). A ring belongs to one
 key: the file names its owner's pubkey and the relay it was issued on, and is refused
 for any other. Two personas of one home that join the same topic hold two rings, each
 with the epochs that persona was given and nothing of the other's.
@@ -46,8 +47,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import giftwrap, secp256k1
-from ._files import PRIVATE, PRIVATE_DIR, write_private
+from . import giftwrap, secp256k1, vault
+from ._files import PRIVATE, make_private_dirs, require_private_dirs
 from .event import Event, dumps, now
 from .groups import Topic
 from .identity import IdentityError, Signer, load_identity
@@ -90,7 +91,7 @@ def _adopt_unowned(home: Path, persona: str, name: str) -> None:
             f"holds {len(held)} identities ({', '.join(held)}): it is not opened for any of "
             f"them until you say whose it is. Move it into its owner's folder, e.g. "
             f"`mkdir -p {target.parent} && mv {legacy} {target}`")
-    target.parent.mkdir(mode=PRIVATE_DIR, parents=True, exist_ok=True)
+    make_private_dirs(target.parent)
     os.replace(legacy, target)
 
 
@@ -180,6 +181,7 @@ class KeyRing:
             raise KeyRingError(f"a keyring belongs to one identity, and {exc}") from exc
         relay = trust.relay_auth_url or trust.relay
         path = keyring_path(home, persona, name)
+        require_private_dirs(path.parent.parent, path.parent)
         if not path.exists():
             _adopt_unowned(home, persona, name)
         try:
@@ -190,7 +192,7 @@ class KeyRing:
             raise KeyRingError(f"{path} is mode {mode:04o}; a keyring holds secret keys and "
                                f"must be 0600 (chmod 600 {path})")
         try:
-            body = json.loads(path.read_text())
+            body = json.loads(vault.read_text(path, home, "keyring"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise KeyRingError(f"cannot read the keyring {path}: {exc}") from exc
         if not isinstance(body, dict) or body.get("schema") != FILE_SCHEMA:
@@ -231,7 +233,9 @@ class KeyRing:
                 "authorities": sorted(self.authorities), "seen": sorted(self.seen)}
         if self.registry is not None:
             body["registry"] = self.registry
-        write_private(self.path, json.dumps(body, indent=2) + "\n")
+        # <home>/keyrings/<persona>/<topic>.json: the home is three folders up
+        vault.write_text(self.path, self.path.parents[2], "keyring",
+                         json.dumps(body, indent=2) + "\n")
 
     # ---------------------------------------------------------------- keys
     @property
@@ -330,7 +334,8 @@ def sync(relay: RelayClient, signer: Signer, trust: Trust, ring: KeyRing) -> dic
     a held key, is reported and not merged. The ring is saved if anything changed."""
     ring.held_by(signer)
     me = signer.pubkey
-    admins: frozenset[str] | None = None
+    admins: frozenset[str] | None = (trust.operator_pubkeys | trust.invite_pubkeys
+                                     if trust.require_encryption else None)
     imported: list[int] = []
     rejected: list[dict] = []
     restored = False
@@ -443,7 +448,9 @@ def reconcile(relay: RelayClient, signer: Signer, ring: KeyRing, topic: Topic) -
     standing = frozenset(roles)
     sent: dict[str, list[int]] = {}
     recorded = dumps(members)
-    for pubkey in sorted(standing - {me}):
+    # A key this keeper revoked (`forget`) is sent nothing, however stale or incomplete
+    # the relay's member list is: the local revocation outranks the roles it shows.
+    for pubkey in sorted(standing - {me} - set(revoked)):
         record = members.setdefault(pubkey, {"history": "from-now", "from_epoch": ring.current,
                                              "name": None, "via": "added by another admin"})
         if record.get("role") == "write-only" and roles[pubkey] != "write-only":
@@ -463,9 +470,11 @@ def reconcile(relay: RelayClient, signer: Signer, ring: KeyRing, topic: Topic) -
         ring.save()                         # each delivery recorded before the next
     if dumps(members) != recorded:
         ring.save()                         # a role another admin changed, now on record
+    listed = standing - {me} - set(revoked)
     return {"redeemed_invites": redeemed, "refused_redemptions": sorted(set(cut)),
-            "delivered": sent, "members": sorted(standing - {me}),
-            "write_only": sorted(pk for pk in standing - {me} if roles[pk] == "write-only")}
+            "delivered": sent, "members": sorted(listed),
+            "revoked_but_listed": sorted(standing & set(revoked)),
+            "write_only": sorted(pk for pk in listed if roles[pk] == "write-only")}
 
 
 def forget(ring: KeyRing, pubkey: str) -> None:

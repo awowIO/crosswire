@@ -90,7 +90,8 @@ different set of files. `--persona NAME` selects the identity within it.
 | `orgs/<campaign>/nostr.toml` | Additional Org's root declaration |
 
 The CLI stores each ring at `<home>/keyrings/<persona>/<topic>.json` with mode
-`0600` and checks the owning key and relay when opening it. A pre-Persona keyring
+`0600`, sealed under the home's OS-held key unless the home keeps plaintext files, and
+checks the owning key and relay when opening it. A pre-Persona keyring
 at `keyrings/<topic>.json` migrates automatically when the home has one matching
 identity. With several identities, the CLI asks the operator to assign it to its owner.
 Processes running as the file owner can read that owner's files. Use separate OS

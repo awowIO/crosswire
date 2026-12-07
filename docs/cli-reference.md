@@ -26,6 +26,15 @@ nostr-mailbox id
 whether the key has relay access, and group access when a group is selected.
 For Compose, Workers and multiple Orgs, see [Self-hosting and relays](self-hosting-and-relays.md).
 
+To stand up your own relay on one Docker host in one command, or to check whether
+any relay qualifies before you use it, see
+[Self-hosting and relays](self-hosting-and-relays.md):
+
+```bash
+crosswire relay init --host relay.example.com --up --campaign team
+crosswire relay probe wss://relay.example.com
+```
+
 ## Invite a teammate
 
 On Alice's machine, mint a single-use Org invite and transfer the file privately to Bob.
@@ -60,6 +69,7 @@ nostr-mailbox relay invite --kubectl --code-file teammate.invite
 On a fresh seat, generate its key before redeeming the raw code.
 
 ```bash
+chmod 600 nostr.toml   # a trust file others may read or write is refused
 export NOSTR_MAILBOX_TRUST="$PWD/nostr.toml"
 nostr-mailbox init
 nostr-mailbox relay join --code-file teammate.invite
@@ -302,6 +312,35 @@ nostr-mailbox topic revoke wave-7 BOB_NPUB
 nostr-mailbox relay revoke BOB_NPUB --kubectl
 ```
 
+## Keep keys under the OS vault
+
+A home's identity files (the nsec of a local key) and keyrings (a topic's epoch keys)
+stay at their usual paths, sealed under one key per home that the operating system
+holds: the macOS Keychain, or on Linux the Secret Service (`secret-tool`) or
+systemd-creds (per user from systemd 256). The first key a home makes declares this in
+`<home>/vault.json`. No key passes through a command line: each vault tool reads it on
+stdin and returns it on stdout. The Linux kernel keyring is not used, because its keys
+do not survive a reboot.
+
+A home made before vaults keeps plaintext `0600` files until the CLI next starts in it
+(`crosswire mcp` and `crosswire ui` included), or until you migrate it. Each sealed
+copy is read back from disk and opened with the key as the vault returns it before the
+plaintext file is replaced. A file that fails any step is left untouched.
+
+```bash
+crosswire vault status
+crosswire vault migrate
+crosswire vault migrate --to plaintext
+```
+
+`--to plaintext` comes first when a home moves to another machine: a Keychain item or a
+systemd host key does not travel with the folder. Headless CI, containers and tests opt
+into plaintext files explicitly with `CROSSWIRE_SECRET_STORE=plaintext`. The home then
+records that choice, and without a vault or that opt-in, `init` refuses to make a key.
+`CROSSWIRE_SECRET_STORE` can also name one vault: `keychain`, `secret-service` or
+`systemd-creds`. Any process running as your user can still ask the vault for the key;
+what sealing removes is a usable key in backups, copies and synced folders.
+
 ## Open a console or MCP server
 
 The local console binds to loopback. The bridge signs on the host with the selected
@@ -310,6 +349,26 @@ a peer permission to send pairwise mail there.
 
 ```bash
 nostr-mailbox ui --port 7890 --open
+```
+
+The console's page carries no credential, and its API answers only a browser that has
+signed in. On start, `ui` prints one JSON line whose `sign_in` is a one-time link,
+`http://127.0.0.1:7890/#boot=<code>`. Open it once, in the browser that will use the
+console: the page spends the code, takes it off the address bar, and keeps a session
+(an `HttpOnly`, `SameSite=Strict` cookie named for the console's port, plus a token in
+that origin's own storage that every API call sends as `X-NM-Token`). `--open` hands
+that link to the system's browser launcher. A spent link signs in nothing more, and a
+browser that never opened it gets a page that can do nothing. Sessions live only in
+the console's process, so a restart signs every browser out: an open tab's next call
+(its room stream's redial, when it follows rooms through the console) is refused, and the
+page asks for the new run's link, which each run prints.
+
+`/api/pair`, the URL that carries this home's MCP bearer, is off by default: that bearer
+acts as any Persona of the home. `--allow-pair` (or `CROSSWIRE_UI_ALLOW_PAIR=1`) lets a
+signed-in browser read it, for pairing an MCP client from the page.
+
+```bash
+nostr-mailbox ui --port 7890 --allow-pair
 ```
 
 For MCP, configure a stdio client to launch the server with its chosen Persona and
@@ -322,9 +381,12 @@ nostr-mailbox --persona alice --topic wave-7 mcp
 With `--http`, the same server answers Streamable HTTP at `/mcp`, HTTP+SSE at `/sse`
 and `/messages`, and OpenAPI 3.1 at `/openapi.json` with `POST /tools/<tool>`. It binds
 `127.0.0.1:7891` unless `--http HOST:PORT`, `--bind` or `--port` says otherwise, and
-prints the URL and the bearer header, led by `magic_mcp_url`: `/mcp/s/<token>`, the
-whole server under the bearer in its path, for a client that takes one URL and no auth
-settings (`magic_openapi_url` is its OpenAPI document, asking for no authentication).
+prints the URL and the bearer header with `<token>` where the bearer goes, never the
+bearer itself, led by `magic_mcp_url`: `/mcp/s/<token>`, the whole server under the
+bearer in its path once `<token>` is filled in from the token file, for a client that
+takes one URL and no auth settings (`magic_openapi_url` is its OpenAPI document, asking
+for no authentication). Its `claude_code` line reads the bearer from that file as it
+runs.
 The bearer comes from `--token-file`, default `<home>/mcp.token` (made `0600`), or
 `--token`, sent as `Authorization: Bearer`, as `?access_token=`, or in that path. A
 client given the plain `/mcp` gets a 401 naming the OAuth metadata, and signs in by
@@ -334,6 +396,26 @@ a watch that waits holds up no other call. `--no-auth` serves loopback only, to
 requests whose `Host` names loopback. An HTTP client is offered no argument that names
 a file on the server's machine.
 
+Over stdio, `mailbox_post` attaches `files` only from under the directory the server
+was started in. `--attach-root DIR` (repeatable), or `CROSSWIRE_ATTACH_ROOT` (several
+separated as `PATH`'s are), names other directories instead. A file is taken by its real
+path, so a symbolic link that leads outside a root is refused, and nothing is attached
+from a Crosswire home, a dotfile or dot-directory under the root, `~/.ssh` or
+`~/Library`. `blob put` and `mail send --attach-file` read any path: they are yours.
+
+```bash
+nostr-mailbox --persona alice mcp --attach-root ~/work/artifacts
+```
+
+While the server's Persona holds an operator key of the campaign, `mailbox_invite`,
+`mailbox_revoke` and `mailbox_board`'s `claim_decide` are refused over MCP (stdio and
+HTTP alike), and the refusal names the CLI command to run instead. `mailbox_list`
+leaves them out of each channel's `capabilities`: an operator's org bus lists no
+`invite`, and a topic it keeps lists no `invite` or `revoke`. Serve agents as a
+Persona that is no operator; a topic's keeper and a declared reviewer keep all three.
+`CROSSWIRE_MCP_ALLOW_OPERATOR=1` in the server's environment lets its MCP clients act
+as the operator.
+
 ```bash
 nostr-mailbox --persona alice --topic wave-7 mcp --http 127.0.0.1:7891
 ```
@@ -341,6 +423,27 @@ nostr-mailbox --persona alice --topic wave-7 mcp --http 127.0.0.1:7891
 The console serves the same routes at its own address, for example
 `http://127.0.0.1:7890/mcp`, with the home's bearer. To connect Claude Desktop and
 ChatGPT, see [Connect ChatGPT and Claude](connect-chatgpt-and-claude.md).
+
+A tool result carries its JSON once, as minified text with no `structuredContent`
+copy, which every client reads. `--results structured` (or
+`CROSSWIRE_MCP_RESULTS=structured`) sends `structuredContent` with a one-line text
+summary, for a client that reads it; a refusal's text stays its whole JSON.
+`--results both` sends the same JSON in each, as before.
+
+Every MCP server (stdio, `--http` and the console's `/mcp`) appends one record per
+JSON-RPC message to a local usage log: `~/.local/state/crosswire/mcp-usage.jsonl`
+(under `$XDG_STATE_HOME` when set, or `CROSSWIRE_TELEMETRY_PATH`), mode `0600` in a
+`0700` directory. A record holds the time, transport, client, harness and session, the
+method, tool and channel, the outcome and error code, the duration, and the bytes read,
+written, as text and as structured content, with the rows and an estimated token count.
+It never holds an argument, a body, a message id, a bearer or a key.
+`CROSSWIRE_NO_TELEMETRY=1` turns it off. `telemetry` sums it by tool, channel, harness,
+transport and method, costliest first.
+
+```bash
+nostr-mailbox telemetry
+nostr-mailbox telemetry --since 2026-12-01
+```
 
 The MCP client can request the tool schemas with `tools/list`. For the complete
 agent-facing command inventory, including socket signers and dropbox invites, see

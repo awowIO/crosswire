@@ -27,9 +27,11 @@ Code) signs itself in, and the person running the server approves it in one clic
 Who approves. A consent hands a client the run of a persona, so the card asks the
 person running the server to prove it once per browser session: the server's own token
 (`<home>/mcp.token`) or the magic URL that carries it, after which a session cookie
-(HttpOnly, SameSite=Lax, Path=/oauth) makes every later consent one click. The console
-passes `owner_trusted`: it is loopback only, gated on its own Host, and serves its whole
-signing page to the same browsers, so its card is one click from the start.
+(HttpOnly, SameSite=Lax, Path=/oauth) makes every later consent one click. The
+console's `/mcp` asks the same: a browser the console signed in with its one-time link
+(`ui`) is not the owner here, and neither is whatever else reaches the console's loopback
+Host, which may be any local process; a card the console vouched for would hand that
+process a persona.
 
 What is kept. `<home>/mcp-oauth.json`, 0600: this home's OAuth key and one record per
 grant (client, persona, the sha256 of its current access and refresh tokens), changed
@@ -191,12 +193,11 @@ def _cookies(header: str | None) -> dict[str, str]:
 # ------------------------------------------------------------------- the server
 class OAuth:
     """The authorization server of one home's HTTP MCP routes. `bearer` is the server's
-    own token, the owner's proof on the consent card; `owner_trusted` skips that proof
-    (the console). Safe to use from several threads."""
+    own token, the owner's proof on the consent card. Safe to use from several threads."""
 
-    def __init__(self, path: str | Path, *, bearer: str, owner_trusted: bool = False,
+    def __init__(self, path: str | Path, *, bearer: str,
                  clock: Callable[[], float] = time.time):
-        self.path, self._bearer, self.owner_trusted = Path(path), bearer, owner_trusted
+        self.path, self._bearer = Path(path), bearer
         self._clock = clock
         self._lock = threading.Lock()
         self._held: tuple[tuple[int, int] | None, dict] | None = None
@@ -351,8 +352,6 @@ class OAuth:
 
     def owner(self, cookie_header: str | None) -> bool:
         """Whether this request comes from the person running the server."""
-        if self.owner_trusted:
-            return True
         given = _cookies(cookie_header).get(OWNER_COOKIE)
         return given is not None and hmac.compare_digest(given.encode(),
                                                          self._owner_value().encode())
@@ -448,10 +447,9 @@ class OAuth:
             if not owner and not self._proves_owner(form.get("owner_token", "")):
                 return self._page(403, **card, owner=False, csrf=anyone,
                                   error="That is not this server's token. Paste the token "
-                                        "in its mcp.token, or the magic URL it printed.")
+                                        "in its mcp.token, or its magic URL.")
             page = self._page(200, **card, owner=True, csrf=mine)   # proven: now the card
-            if not self.owner_trusted:
-                page.headers["Set-Cookie"] = self._owner_cookie(secure=secure)
+            page.headers["Set-Cookie"] = self._owner_cookie(secure=secure)
             return page
         if not hmac.compare_digest((form.get("csrf") or "").encode(), mine.encode()):
             return self._forged()
@@ -691,7 +689,7 @@ def consent_page(*, name: str | None, owner: bool, error: str | None, redirect: 
                 '<input type="hidden" name="step" value="owner">'
                 '<div><label for="owner_token">Prove you run this server</label>'
                 '<input id="owner_token" name="owner_token" type="password" autocomplete="off" '
-                'required placeholder="its token, or the magic URL it printed" autofocus></div>'
+                'required placeholder="its token, or its magic URL" autofocus></div>'
                 f'{alert}<button class="go" type="submit">Continue</button>'
                 '<p class="small">Asked once per browser session: the token is in the '
                 "server's mcp.token, and the magic URL (…/mcp/s/…) carries it. A page anyone "

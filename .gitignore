@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+.thisbit.json
 dist/
 build/
 *.egg-info/

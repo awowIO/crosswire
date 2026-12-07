@@ -18,18 +18,68 @@ crosswire relay check
 ```
 
 An organization that keeps its roster, traffic metadata and artifacts on its own hosts
-runs an isolated relay instead, such as an internal `wss://relays.awow.io`, rendered
+runs an isolated relay instead, such as an internal `wss://relays.example.com`, rendered
 from `awowIO/nostr-relay-deploy` as the sections below describe. Name it with
 `--relay`. Setup's admin reach (`--kubectl`, `--compose` or `--exec`) runs that relay's
 own admin CLI, so setup refuses those flags without `--relay`, before it writes anything.
 
 ```bash
-crosswire setup --relay wss://relays.awow.io --campaign team --kubectl
+crosswire setup --relay wss://relays.example.com --campaign team --kubectl
 crosswire relay check
 ```
 
 The two never exchange messages or blobs. One machine can belong to both, each campaign
 with its own declaration (see the split-horizon topology at the end of this guide).
+
+## Check a relay before you rely on it
+
+`relay probe` tells whether any relay, yours or a community one such as an
+`ohstr/ncli` or `pyramid` instance, is ready for Crosswire's private mode. It reads the
+relay's NIP-11 document over HTTPS and opens one WebSocket that sends nothing, so it
+never publishes and never authenticates. Exit 0 means ready; `--json` prints the same
+report for a script or an agent.
+
+```bash
+crosswire relay probe wss://relay.example.com
+crosswire relay probe wss://relay.example.com --json
+```
+
+A blocker is something the client will not work without: `auth_required` and
+`membership_required` in NIP-11, and a NIP-42 AUTH challenge as soon as the socket
+opens. A warning is something it works around at a cost. NIP-43 (invite claims) and
+NIP-29 (topics) not advertised; a `max_limit` below 1,024, so history is read in
+smaller pages; a `max_message_length` too small for the campaign's 16,384-byte events,
+so the cap drops to what the relay can carry. The client reads both limits from NIP-11
+before it pages or publishes: on a relay that serves 500 events per request (strfry,
+pyramid) it asks for 500, so a full page is seen as full and a busy second raises
+instead of losing its tail, and an event the relay would cut off fails before it is
+sent. A relay whose NIP-11 document cannot be read is not paged or written to.
+
+## One host, one command: `relay init`
+
+On a host with Docker Engine and Compose v2, a DNS name pointing at it and inbound TCP
+80 and 443 open, `relay init` stands up this repository's Compose relay (Caddy for TLS
+in front of the pinned `ncli`).
+
+```bash
+sudo install -d -o 65532 -g 65532 crosswire-relay/data    # Linux only: the relay's UID
+crosswire relay init --host relay.example.com --dir crosswire-relay --up --campaign team
+```
+
+It writes `compose.yaml`, `Caddyfile` and `relay.yaml` (the files in
+`deploy/nostr-relay/`, byte for byte) and a mode-0600 `.env` with `RELAY_HOST` and a
+fresh 32-byte relay signing key. With `--up` it then runs `docker compose up -d`, reads
+NIP-11 until both gates answer (bounded by `--timeout-seconds`; a first start that
+obtains a TLS certificate may need more than the default), runs
+`setup --compose <dir>/compose.yaml` for this machine's key, and prints the first
+single-use join link. The link is a bearer secret: send it to one person, privately.
+
+Running it again is safe, and is how to resume after a timeout. A file already there
+is kept unless `--force` is given, and the signing key in an existing `.env` is never
+replaced, with `--force` or without. A run that cannot go ahead (another host in
+`.env`, no `docker` on PATH, a campaign of that name on another relay) stops before it
+writes or starts anything. Without `--up` it only writes the files and says what to
+run next. Keep `.env` and `data/` in the host's backup and out of Git.
 
 ## Render the deployment
 
@@ -145,9 +195,10 @@ page separately for browser visitors. [Pages deployment notes](https://github.co
 ### Bundled relay examples
 
 This client repository also carries [Compose and Kubernetes manifests](https://github.com/awowIO/crosswire/tree/main/deploy/nostr-relay).
-Its bundled `relay.yaml` sets `memberClaims: false`. To mint an invite there, use
-`invite --admin` after operator setup. The deployment repository's templates enable
-member-issued invites over the WebSocket.
+Its bundled `relay.yaml` has the deployment repository's gates, membership and group
+settings, member-issued invites over the WebSocket (`memberClaims`) included; a test
+holds the two together when both are checked out side by side. `relay init` writes
+these same files.
 
 ## Split-horizon two-relay topology
 
@@ -158,7 +209,7 @@ Choose distinct campaign and topic names when a machine joins both in one mailbo
 
 | | Internal fleet | External collaborators |
 | --- | --- | --- |
-| Relay | `wss://fleet.example.internal` | e.g. `wss://relay.awow.io` |
+| Relay | `wss://fleet.example.internal` | e.g. `wss://relay.example.com` |
 | Org / local Persona | `fleet` / `fleet-operator` | `partners` / `partner-contact` |
 | Members | Fleet operators and agent seats | Project contacts and invited seats |
 | Example topic | `fleet-builds` | `partner-review` |
@@ -184,9 +235,9 @@ nostr-mailbox --persona partner-contact \
 ```
 
 The Persona chooses the signing key. The declaration chooses the relay and campaign.
-With MCP, `mailbox_list` shows the registered Orgs and the server's default bus.
-For an explicit route, call `mailbox_post` or `mailbox_watch` with `channel: "bus"`,
-the intended `org` and its `persona`. A collaborator who needs one room can receive
+With MCP, `mailbox_list` shows each Org's bus by its channel id: `bus` for the
+server's default, `org/<campaign>/bus` for every other. For an explicit route, call
+`mailbox_post` or `mailbox_watch` with that channel id and the intended `persona`. A collaborator who needs one room can receive
 a topic invite on a backend that supports it. Select that room with `--topic`.
 
 The operator of both relays can run a second `setup` under its own Persona and admin

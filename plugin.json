@@ -17,6 +17,7 @@
     "antigravity"
   ],
   "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
   "extensions": {
     "com.openai": {
       "interface": {

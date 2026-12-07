@@ -24,13 +24,13 @@ import json
 import os
 import re
 import shutil
-import ssl
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import transport
 from .event import Clock, NostrError, dumps, now, unsigned
 from .identity import BLOSSOM_AUTH_KIND, Signer
 from .relay import DEFAULT_WAIT_S, MAX_MESSAGE_BYTES
@@ -82,7 +82,7 @@ class BlossomClient:
     def __init__(self, origin: str, signer: Signer, *, server: str | None = None,
                  timeout_s: float = DEFAULT_WAIT_S, auth_ttl_s: int = AUTH_TTL_S,
                  allow_cleartext: bool = False, clock: Clock = time.time,
-                 max_blob_bytes: int = MAX_BLOB_BYTES):
+                 max_blob_bytes: int = MAX_BLOB_BYTES, vpn_only: bool = False):
         """`origin` is where requests go. `server` is the `host[:port]` the blob server
         knows itself by, when that differs: a seat inside the cluster dials the Service
         and still has to name the public host in what it signs. `max_blob_bytes` is the
@@ -109,13 +109,14 @@ class BlossomClient:
         self._parts, self.signer = parts, signer
         self.timeout_s, self.auth_ttl_s, self.clock = timeout_s, auth_ttl_s, clock
         self.max_blob_bytes = max_blob_bytes
+        self.vpn_only = vpn_only
+        self.loopback_only = parts.scheme == "http" and not allow_cleartext
 
     def _connection(self) -> http.client.HTTPConnection:
         host, port = self._parts.hostname, self._parts.port
-        if self._parts.scheme == "https":
-            return http.client.HTTPSConnection(host, port, timeout=self.timeout_s,
-                                               context=ssl.create_default_context())
-        return http.client.HTTPConnection(host, port, timeout=self.timeout_s)
+        return transport.http_connection(self._parts.scheme, host, port, self.timeout_s,
+                                         vpn_only=self.vpn_only,
+                                         loopback_only=self.loopback_only)
 
     def _authorization(self, verb: str, sha256: str) -> str:
         stamp = now(self.clock)

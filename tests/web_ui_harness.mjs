@@ -60,7 +60,8 @@ function summarize(id, scope, view) {
   const topics = {};
   for (const [t, tv] of Object.entries(view.topics)) {
     topics[t] = { sealed: tv.sealed,
-      messages: tv.messages.map((m) => ({ id: m.id, author: m.author, body: m.body, kind: m.kind, epoch: m.epoch, refs: m.refs, released: !!m.released })),
+      messages: tv.messages.map((m) => ({ id: m.id, author: m.author, body: m.body, kind: m.kind, epoch: m.epoch, refs: m.refs, released: !!m.released,
+        reply_to: m.reply_to, to: m.to, urgency: m.urgency, effective_urgency: m.effective_urgency, meta: m.meta, unknown: m.unknown })),
       acks: tv.acks.map((a) => ({ msg_id: a.msg_id, seat: a.seat, disposition: a.disposition, author: a.author, result_ref: a.result_ref || null, epoch: a.epoch })) };
   }
   const tri = NM.triage(view);
@@ -76,7 +77,9 @@ function summarize(id, scope, view) {
 }
 
 async function session(c) {
-  const trust = NM.makeTrust(c.trust);
+  // `discover`: signed in with a key, a relay and a campaign only, as the console's nsec and
+  // NIP-07 sign-in is without the original invite: no operator keys, no campaign key
+  const trust = NM.makeTrust(c.trust, { discover: !!c.discover });
   const signer = c.bridge ? new NM.BridgeSigner(c.bridge.base, c.bridge.token, c.bridge.persona) : new NM.KeySigner(h(c.secret));
   const relay = new NM.RelayClient(trust.relay, signer, { authUrl: trust.relay_auth_url || trust.relay, timeoutS: c.timeout_s });
   await relay.connect();
@@ -97,7 +100,8 @@ async function session(c) {
   };
   let L = await load();
   const run = {
-    post: (o) => desk.post(L.scopes[o.scope], o.topic, { body: o.body, kind: o.kind || 'message', subject: o.subject || '', refs: o.refs || [], reply_to: o.reply_to || null }, o.key),
+    post: (o) => desk.post(L.scopes[o.scope], o.topic, { body: o.body, kind: o.kind || 'message', subject: o.subject || '', refs: o.refs || [], reply_to: o.reply_to || null,
+      to: o.to || [], urgency: o.urgency || null, meta: o.meta || null }, o.key),
     post_in_epoch: (o) => desk.post({ ...L.scopes[o.scope], current: o.epoch }, o.topic, { body: o.body, kind: o.kind || 'message', subject: '', refs: [], reply_to: null }),
     ack: (o) => desk.ack(L.scopes[o.scope], L.views[o.scope], o.topic, o.seat, o.msg, { disposition: o.disposition, result_ref: o.result_ref || null, note: o.note || null }),
     todo: (o) => desk.todo(L.scopes[o.scope], L.views[o.scope], o.note, { target: o.target }),

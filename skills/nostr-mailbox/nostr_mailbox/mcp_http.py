@@ -1,4 +1,4 @@
-"""`nostr-mailbox mcp --http`: the six MCP tools over HTTP. `nostr-mailbox ui` serves the
+"""`nostr-mailbox mcp --http`: the nine MCP tools over HTTP. `nostr-mailbox ui` serves the
 same routes beside its console.
 
 Three wires carry the JSON-RPC 2.0 that `mcp.handle_rpc` answers on stdio:
@@ -16,7 +16,8 @@ Three wires carry the JSON-RPC 2.0 that `mcp.handle_rpc` answers on stdio:
   as `event: message`, and in the response body too, for a client that reads either.
 - OpenAPI 3.1 (ChatGPT Custom GPT Actions). `GET /openapi.json` describes
   `POST /tools/<tool>`: the body is the tool's arguments, the answer what the tool says,
-  or `{"error", "type"}` with a 4xx or 5xx status.
+  or `{"error", "type"}` with a 4xx or 5xx status; a tool's own refusal adds its `code`,
+  and the `field` and `next` call that repair it (`mcp.failure`).
 
 Who may call. Every route but `/openapi.json`, the OAuth routes and the CORS preflight
 needs a bearer, sent three ways: `Authorization: Bearer <token>`, `?access_token=<token>`,
@@ -37,13 +38,20 @@ it. A client that takes one URL and no auth settings is handed that URL alone; t
 OpenAPI document under it names it as its server and asks for no authentication (a GPT
 Action imports it with Authentication: None). Such a URL is the bearer: whoever holds it
 holds the server. This server never writes a path's token (or an `access_token`) into its
-log; a proxy in front of it may, so keep its access log private or off.
+log, its usage records or its startup line (`banner` prints `<token>` where it goes); a
+proxy in front of it may, so keep its access log private or off.
 
 What a client may do. An HTTP client may be on another machine, so it is offered no
-argument naming a file on this one (`mcp.LOCAL_FILE_ARGUMENTS`). Tool calls run at once,
-each on its own request's thread (`mcp.call_tool`), so one client's watch that waits
-holds up no other's post. A request body holds at most `mcp.MAX_FRAME_BYTES` (413). A
-stream waits on its socket and a wake pipe: nothing polls."""
+argument naming a file on this one (`mcp.LOCAL_FILE_ARGUMENTS`); one signed in by OAuth
+acts as its granted persona, and its `tools/list` offers no `persona` argument. Tool
+calls run at once, each on its own request's thread (`mcp.call_tool`), so one client's
+watch that waits holds up no other's post. A request body holds at most
+`mcp.MAX_FRAME_BYTES` (413). A stream waits on its socket and a wake pipe: nothing
+polls.
+
+While it runs, `McpServer` watches its default persona's channels (`watcher`), unless
+--no-watcher or CROSSWIRE_NO_WATCHER: the spool its seat's hooks read stays current, and
+a call acting as that persona carries its `pending_for_me` digest."""
 from __future__ import annotations
 
 import argparse
@@ -60,6 +68,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 import traceback
 from collections import deque
 from collections.abc import Callable
@@ -69,7 +78,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, unquote_plus, urlsplit
 
-from . import __version__, mcp
+from . import __version__, mcp, spool
+from . import watcher as watchers
 from ._files import write_private
 from .blossom import BlossomError
 from .errors import NostrError
@@ -88,6 +98,8 @@ from .mcp_oauth import (
     OAuthStoreError,
     single,
 )
+from .origin import slug as harness_slug
+from .output import safe_text
 from .relay import RelayError
 
 DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 7891     # the console is 7890
@@ -107,13 +119,22 @@ ALLOW_HEADERS = ("Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Proto
 # tool description goes in the request body's schema instead.
 GPT_OPERATION_DESCRIPTION_CHARS = 300
 SUMMARIES = {
-    "mailbox_list": "List this machine's personas, orgs, channels and keyrings",
-    "mailbox_invite": "Mint a single-use invite into a channel or an org",
-    "mailbox_join": "Join a relay, org or channel from an nm1_ invite",
+    "mailbox_list": "Show this persona, its channels and what it may do in each",
+    "mailbox_watch": "Read this seat's pending messages, oldest first",
+    "mailbox_history": "Replay a channel's messages without settling them",
+    "mailbox_ack": "Settle one message after acting on it",
     "mailbox_post": "Post a message to a channel",
-    "mailbox_watch": "Read this seat's unsettled messages or the history, and ack one",
+    "mailbox_invite": "Mint a single-use invite link into a topic or an org",
+    "mailbox_join": "Join a relay, org or topic from an invite link",
     "mailbox_board": "Read or write a channel's Route Board, claims, handoffs and checkpoints",
+    "mailbox_revoke": "Remove a member from a topic this persona keeps",
 }
+# What reads and settles nothing: ChatGPT may let a user allow it once for all.
+READ_ONLY_TOOLS = frozenset({"mailbox_list", "mailbox_watch", "mailbox_history"})
+# Tool refusals whose repair is in the arguments (400); the rest are state (422).
+_ARGUMENT_CODES = frozenset({"invalid_argument", "unknown_argument", "missing_field",
+                             "conflicting_arguments", "wrong_tool", "invalid_cursor",
+                             "cursor_scope_mismatch"})
 _TOKEN = re.compile(r"[\x21-\x7e]+")        # what a header carries: visible ASCII, no space
 
 
@@ -126,10 +147,12 @@ class _Status(McpHttpError):
     `rpc` is the JSON-RPC error code of a route that speaks JSON-RPC, else None."""
 
     def __init__(self, status: int, message: str, *, rpc: int | None = None,
-                 kind: str | None = None, headers: dict | None = None):
+                 kind: str | None = None, headers: dict | None = None,
+                 detail: dict | None = None):
         super().__init__(message)
         self.status, self.rpc, self.headers = status, rpc, headers or {}
         self.kind = kind or HTTPStatus(status).phrase.replace(" ", "")
+        self.detail = detail or {}
 
 
 # ----------------------------------------------------------------- where, and who
@@ -231,7 +254,8 @@ def request_origin(headers) -> str | None:
 
 def redact(text: str) -> str:
     """`text` (a log line) without the bearer a request target may carry."""
-    return _SECRET_IN_TARGET.sub(lambda m: (m.group(1) or m.group(2)) + "<redacted>", text)
+    return _SECRET_IN_TARGET.sub(lambda m: (m.group(1) or m.group(2)) + "<redacted>",
+                                 safe_text(text, single_line=True))
 
 
 def _query_bearer(query: str) -> str:
@@ -355,6 +379,10 @@ class _Session:
     # Only a bearer of the same grant (its tokens rotate) may use it, so one client's
     # replies never reach another's stream.
     grant: str | None = None
+    # what its usage records name: its client's `clientInfo.name`, from the initialize
+    # that opened it, and a random tag that is not its id (the id is half a credential)
+    client: str | None = None
+    tag: str = field(default_factory=lambda: "h-" + secrets.token_hex(6))
 
 
 class _Exchange:
@@ -362,16 +390,25 @@ class _Exchange:
     Origin earned; `started` is whether a status line went out. `grant` and `persona`
     are the OAuth grant its bearer belongs to and the one persona it was granted, None
     for the server's own token; `prefix` is the capability path it came under
-    (`/mcp/s/<token>`), else empty."""
+    (`/mcp/s/<token>`), else empty. The rest is what its usage record says: the status
+    sent, the body bytes read and written, the JSON-RPC message and its reply, its
+    session, and an outcome that overrides the reply's (the client left, a bug)."""
 
     def __init__(self, handler: BaseHTTPRequestHandler, cors: dict[str, str]):
         self.handler, self.cors, self.started = handler, cors, False
         self.grant: str | None = None
         self.persona: str | None = None
         self.prefix = ""
+        self.status: int | None = None
+        self.request_bytes = self.sent_bytes = 0
+        self.message = self.reply = None
+        self.session: _Session | None = None
+        self.home_dir: str | Path | None = None
+        self.outcome: str | None = None
 
     def _head(self, status: int, headers: dict) -> None:
         handler = self.handler
+        self.status = status
         handler.send_response(status)
         for name, value in {**self.cors, "Cache-Control": "no-store",
                             "X-Content-Type-Options": "nosniff", **headers}.items():
@@ -386,6 +423,7 @@ class _Exchange:
                             **length, **(headers or {})})
         if body and self.handler.command != "HEAD":
             self.handler.wfile.write(body)
+            self.sent_bytes += len(body)
 
     def json(self, status: int, value, headers: dict | None = None) -> None:
         self.send(status, _dumps(value).encode(), "application/json; charset=utf-8", headers)
@@ -403,8 +441,35 @@ class _Exchange:
             return
         body = ({"jsonrpc": "2.0", "id": None,
                  "error": {"code": refusal.rpc, "message": str(refusal)}}
-                if refusal.rpc is not None else {"error": str(refusal), "type": refusal.kind})
+                if refusal.rpc is not None else {"error": str(refusal), "type": refusal.kind,
+                                                 **refusal.detail})
         self.json(refusal.status, body, {**refusal.headers, "Connection": "close"})
+
+
+def _rpc_transport(method: str, path: str) -> str | None:
+    """The transport a request's usage record names: a POST to `/mcp`
+    (`streamable-http`), `/messages` (`sse`) or `/tools/<tool>` (`openapi`), under a
+    capability URL too; None for any other request, which leaves none."""
+    if method != "POST":
+        return None
+    if path.startswith(CAPABILITY):
+        rest = path[len(CAPABILITY):].partition("/")[2]
+        path = "/" + rest if rest else MCP
+    if path == MCP:
+        return "streamable-http"
+    if path == MESSAGES:
+        return "sse"
+    return "openapi" if path.startswith(TOOLS_PREFIX) else None
+
+
+def _client_name(message) -> str | None:
+    """The `clientInfo.name` an initialize names, else None."""
+    if not (isinstance(message, dict) and message.get("method") == "initialize"):
+        return None
+    params = message.get("params")
+    info = params.get("clientInfo") if isinstance(params, dict) else None
+    name = info.get("name") if isinstance(info, dict) else None
+    return name if isinstance(name, str) else None
 
 
 def _media(accept: str | None) -> set[str]:
@@ -424,15 +489,19 @@ class McpHttp:
     sends it every request, the console those it `owns`. `token` is the bearer (None:
     none asked); `defaults(handler)` gives `mcp.call_tool`'s keywords for one request;
     `host_ok`, when given, must accept the request's `Host`. `oauth_file`, beside a
-    `token`, turns OAuth sign-in on and is where its grants are kept (`mcp_oauth`);
-    `owner_trusted` makes its consent card one click from the start (the console)."""
+    `token`, turns OAuth sign-in on and is where its grants are kept (`mcp_oauth`).
+    `results` is how a tool result carries its JSON (`mcp.result_mode`). Each POST to
+    `/mcp`, `/messages` or `/tools/<tool>` leaves a usage record (`telemetry`), refused
+    ones included, and none names its path, its token or its session id."""
 
     def __init__(self, *, token: str | None,
                  defaults: Callable[[BaseHTTPRequestHandler], dict],
                  host_ok: Callable[[str | None], bool] | None = None,
-                 oauth_file: str | Path | None = None, owner_trusted: bool = False):
+                 oauth_file: str | Path | None = None,
+                 results: str | None = None):
         self.token, self._defaults, self._host_ok = token, defaults, host_ok
-        self.oauth = (OAuth(oauth_file, bearer=token, owner_trusted=owner_trusted)
+        self.results = mcp.result_mode(results)
+        self.oauth = (OAuth(oauth_file, bearer=token)
                       if token is not None and oauth_file is not None else None)
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
@@ -462,8 +531,10 @@ class McpHttp:
 
     # ---- one request
     def handle(self, handler: BaseHTTPRequestHandler) -> None:
+        began = time.monotonic()
         parts = urlsplit(handler.path)
         path, method = parts.path.rstrip("/") or "/", handler.command
+        transport = _rpc_transport(method, path)
         origin, host = handler.headers.get("Origin"), handler.headers.get("Host")
         forwarded = (handler.headers.get("X-Forwarded-Host") or "").partition(",")[0] or None
         cors = ({"Access-Control-Allow-Origin": origin, "Vary": "Origin",
@@ -471,9 +542,18 @@ class McpHttp:
                 if origin is not None and origin_allowed(origin, host, forwarded) else {})
         out = _Exchange(handler, cors)
         try:
+            self._handle(out, origin, host, forwarded, method, path, parts.query)
+        finally:
+            if transport is not None:
+                self._usage(out, transport, began)
+
+    def _handle(self, out: _Exchange, origin: str | None, host: str | None,
+                forwarded: str | None, method: str, path: str, query: str) -> None:
+        handler = out.handler
+        try:
             self._gate(origin, host, forwarded)
-            path = self._authenticate(out, method, path, parts.query)
-            self._dispatch(out, method, path, parts.query)
+            path = self._authenticate(out, method, path, query)
+            self._dispatch(out, method, path, query)
         except _Status as refusal:
             out.refuse(refusal)
         except OAuthError as exc:           # in the shape an OAuth client reads (RFC 6749 §5.2)
@@ -484,15 +564,32 @@ class McpHttp:
             out.refuse(_Status(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc),
                                kind=type(exc).__name__))
         except (BrokenPipeError, ConnectionResetError) as exc:
+            out.outcome = "disconnected"
             handler.close_connection = True
             handler.log_message("the client left before its answer was written: %r", exc)
         except Exception:                   # a bug: logged whole, and the client told
+            out.outcome = "internal_error"
             traceback.print_exc(file=sys.stderr)
             handler.close_connection = True
             if not out.started:
                 out.json(HTTPStatus.INTERNAL_SERVER_ERROR,
                          {"error": "the MCP server failed; its traceback is on its stderr",
                           "type": "InternalError"}, {"Connection": "close"})
+
+    def _usage(self, out: _Exchange, transport: str, began: float) -> None:
+        """The usage record of one POST to an RPC route (`mcp.record_usage`). One refused
+        before its JSON-RPC was read is `refused`, its code the HTTP status."""
+        outcome, code = out.outcome, None
+        if (outcome is None and out.reply is None and out.status is not None
+                and out.status >= HTTPStatus.BAD_REQUEST):
+            outcome, code = "refused", f"http_{out.status}"
+        client = out.session.client if out.session is not None else None
+        mcp.record_usage(out.message, out.reply, transport=transport, began=began,
+                         request_bytes=out.request_bytes, response_bytes=out.sent_bytes,
+                         client=client, harness=harness_slug(client) if client else None,
+                         session=out.session.tag if out.session is not None else None,
+                         results=None if transport == "openapi" else self.results,
+                         home_dir=out.home_dir, outcome=outcome, error_code=code)
 
     def _gate(self, origin: str | None, host: str | None, forwarded: str | None) -> None:
         """The checks every request passes before anything is read or run."""
@@ -538,8 +635,8 @@ class McpHttp:
         signin = (", or sign in by OAuth: an MCP client handed only this URL does so by "
                   "itself" if self.oauth is not None else "")
         raise _Status(HTTPStatus.UNAUTHORIZED, "missing or wrong bearer token: send "
-                      "Authorization: Bearer <token>, the one this server printed when it "
-                      "started (kept in its token file, <home>/mcp.token by default)" + signin,
+                      "Authorization: Bearer <token>, the one kept in this server's token file "
+                      "(<home>/mcp.token by default)" + signin,
                       headers={"WWW-Authenticate": self._challenge(out.handler, path)})
 
     def _admit(self, out: _Exchange, given: str) -> bool:
@@ -605,11 +702,13 @@ class McpHttp:
             defaults = self._defaults(out.handler)
         except NostrError as exc:           # a persona the request names is no name
             raise _Status(HTTPStatus.BAD_REQUEST, str(exc), kind=type(exc).__name__) from exc
+        out.home_dir = defaults.get("home_dir")
         return {**defaults, "local_files": False, "bound_persona": out.persona}
 
-    def _body(self, handler, *, rpc: bool, empty_ok: bool = False):
+    def _body(self, out: _Exchange, *, rpc: bool, empty_ok: bool = False):
         """The request's JSON, or None for no body where `empty_ok`. A body without a
         Content-Length, over the frame cap or not JSON is refused unread."""
+        handler = out.handler
         invalid = -32600 if rpc else None
         length = handler.headers.get("Content-Length")
         if handler.headers.get("Transfer-Encoding"):
@@ -633,6 +732,7 @@ class McpHttp:
             raise _Status(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send JSON (Content-Type: "
                           f"application/json), not {kind or 'no type'}", rpc=invalid)
         raw = handler.rfile.read(size)
+        out.request_bytes = len(raw)
         if len(raw) < size:
             raise _Status(HTTPStatus.BAD_REQUEST, f"the body ended {len(raw):,} bytes into "
                           f"its {size:,}", rpc=invalid)
@@ -643,8 +743,10 @@ class McpHttp:
                           rpc=-32700 if rpc else None) from exc
 
     # ---- sessions
-    def _open(self, out: _Exchange, *, legacy: bool, protocol: str | None = None) -> _Session:
-        session = _Session(secrets.token_urlsafe(32), legacy, protocol, grant=out.grant)
+    def _open(self, out: _Exchange, *, legacy: bool, protocol: str | None = None,
+              client: str | None = None) -> _Session:
+        session = _Session(secrets.token_urlsafe(32), legacy, protocol, grant=out.grant,
+                           client=client)
         with self._lock:
             if self._closed:
                 raise _Status(HTTPStatus.SERVICE_UNAVAILABLE, "this server is stopping")
@@ -691,27 +793,31 @@ class McpHttp:
         if version is not None and version not in mcp.PROTOCOL_VERSIONS:
             raise _Status(HTTPStatus.BAD_REQUEST, f"{VERSION_HEADER} {version!r} is not one "
                           f"this server speaks: {list(mcp.PROTOCOL_VERSIONS)}", rpc=-32600)
-        message = self._body(handler, rpc=True)
+        message = out.message = self._body(out, rpc=True)
         batch = message if isinstance(message, list) else [message]
-        opening = [m["id"] for m in batch if isinstance(m, dict) and "id" in m
+        opening = [m for m in batch if isinstance(m, dict) and "id" in m
                    and m.get("method") == "initialize"]
         named = handler.headers.get(SESSION_HEADER)
         if named is not None and not opening:
-            self._session(out, named, legacy=False)
-        reply = mcp.handle_rpc(message, **self._server(out))
+            out.session = self._session(out, named, legacy=False)
+        reply = out.reply = mcp.handle_rpc(message, results=self.results, **self._server(out))
         headers = {}
         if opening:
             replies = reply if isinstance(reply, list) else [reply]
             done = next((r for r in replies if isinstance(r, dict) and "result" in r
-                         and r.get("id") == opening[0]), None)
+                         and r.get("id") == opening[0]["id"]), None)
             if done is not None:
-                headers[SESSION_HEADER] = self._open(
-                    out, legacy=False, protocol=done["result"]["protocolVersion"]).id
+                out.session = self._open(out, legacy=False,
+                                         protocol=done["result"]["protocolVersion"],
+                                         client=_client_name(opening[0]))
+                headers[SESSION_HEADER] = out.session.id
         if reply is None:
             out.send(HTTPStatus.ACCEPTED, headers=headers)
         elif _only_sse(handler):
             out.stream(headers)
-            handler.wfile.write(_frame("message", _dumps(reply), next(self._ids)))
+            data = _dumps(reply)
+            handler.wfile.write(_frame("message", data, next(self._ids)))
+            out.sent_bytes += len(data.encode())
         else:
             out.json(HTTPStatus.OK, reply, headers)
 
@@ -757,9 +863,13 @@ class McpHttp:
             raise _Status(HTTPStatus.BAD_REQUEST, f"POST {MESSAGES} names its session, as "
                           f"the endpoint event of GET {SSE} gave it: "
                           f"{MESSAGES}?session_id=<sid>", rpc=-32600)
-        session = self._session(out, named, legacy=True)
-        message = self._body(out.handler, rpc=True)
-        reply = mcp.handle_rpc(message, **self._server(out))
+        session = out.session = self._session(out, named, legacy=True)
+        message = out.message = self._body(out, rpc=True)
+        if session.client is None:
+            session.client = next((_client_name(m) for m in
+                                   (message if isinstance(message, list) else [message])
+                                   if _client_name(m)), None)
+        reply = out.reply = mcp.handle_rpc(message, results=self.results, **self._server(out))
         if reply is None:
             out.send(HTTPStatus.ACCEPTED)
             return
@@ -783,24 +893,32 @@ class McpHttp:
         name = path[len(TOOLS_PREFIX):]
         if name not in mcp.HANDLERS:
             raise _Status(HTTPStatus.NOT_FOUND, f"no tool {name!r}; tools: {sorted(mcp.HANDLERS)}")
-        arguments = self._body(out.handler, rpc=False, empty_ok=True)
+        arguments = self._body(out, rpc=False, empty_ok=True)
         if arguments is None:
             arguments = {}
         if not isinstance(arguments, dict):
             raise _Status(HTTPStatus.BAD_REQUEST, f"POST {path} takes the tool's arguments as "
                           "one JSON object")
+        # its usage record reads it as the tools/call it is, its result said once
+        out.message = {"jsonrpc": "2.0", "id": None, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}}
         server = self._server(out)
         try:
             payload = mcp.call_tool(name, arguments, **server)
-        except mcp.InvalidArguments as exc:
-            raise _Status(HTTPStatus.BAD_REQUEST, str(exc), kind=type(exc).__name__) from exc
-        except mcp.NotThisPersona as exc:
-            raise _Status(HTTPStatus.FORBIDDEN, str(exc), kind=type(exc).__name__) from exc
-        except (RelayError, BlossomError) as exc:
-            raise _Status(HTTPStatus.BAD_GATEWAY, str(exc), kind=type(exc).__name__) from exc
         except (NostrError, OSError) as exc:
-            raise _Status(HTTPStatus.UNPROCESSABLE_ENTITY, str(exc),
-                          kind=type(exc).__name__) from exc
+            said = mcp.failure(exc)
+            out.reply = {"result": {"content": [], "structuredContent": said, "isError": True}}
+            if isinstance(exc, mcp.NotThisPersona):
+                status = HTTPStatus.FORBIDDEN
+            elif said["code"] in _ARGUMENT_CODES:
+                status = HTTPStatus.BAD_REQUEST
+            elif isinstance(exc, (RelayError, BlossomError)):
+                status = HTTPStatus.BAD_GATEWAY
+            else:
+                status = HTTPStatus.UNPROCESSABLE_ENTITY
+            raise _Status(status, said.pop("hint"), kind=type(exc).__name__,
+                          detail=said) from exc
+        out.reply = {"result": {"content": [], "structuredContent": payload, "isError": False}}
         out.json(HTTPStatus.OK, payload)
 
     # ---- OAuth sign-in (mcp_oauth)
@@ -830,7 +948,7 @@ class McpHttp:
 
     def _register(self, out: _Exchange, path: str, query: str) -> None:
         oauth = self._oauth()
-        body = self._body(out.handler, rpc=False)
+        body = self._body(out, rpc=False)
         if not isinstance(body, dict):
             raise OAuthError("invalid_client_metadata", "a client's metadata is one JSON object")
         out.json(HTTPStatus.CREATED, oauth.register(body))
@@ -944,8 +1062,8 @@ def openapi(base_url: str, *, auth: bool) -> dict:
             "requestBody": {"required": bool(schema.get("required")), "content": {
                 "application/json": {"schema": {**schema, "description": tool["description"]}}}},
             "responses": responses}
-        if name == "mailbox_list":          # it reads local files only: ChatGPT may let a
-            operation["x-openai-isConsequential"] = False   # user allow it once for all
+        if name in READ_ONLY_TOOLS:
+            operation["x-openai-isConsequential"] = False
         paths[f"{TOOLS_PREFIX}{name}"] = {"post": operation}
     doc = {"openapi": "3.1.0",
            "info": {"title": "nostr-mailbox", "version": __version__,
@@ -953,13 +1071,18 @@ def openapi(base_url: str, *, auth: bool) -> dict:
            "servers": [{"url": base_url}], "paths": paths,
            "components": {"schemas": {"Error": {
                "type": "object", "required": ["error", "type"],
-               "properties": {"error": {"type": "string", "description": "why, in words"},
-                              "type": {"type": "string", "description": "the refusal's kind"}}}}}}
+               "properties": {
+                   "error": {"type": "string", "description": "why, in words"},
+                   "type": {"type": "string", "description": "the refusal's kind"},
+                   "code": {"type": "string", "description": "a tool refusal's stable code"},
+                   "field": {"type": "string", "description": "the argument at fault"},
+                   "next": {"type": "object", "description": "a call that would work: "
+                                                            "{tool, arguments}"}}}}}}
     if auth:
         doc["components"]["securitySchemes"] = {"bearerAuth": {
             "type": "http", "scheme": "bearer",
-            "description": "The token the server printed when it started, kept in its token "
-                           "file (<home>/mcp.token by default)"}}
+            "description": "The token kept in the server's token file (<home>/mcp.token "
+                           "by default)"}}
         doc["security"] = [{"bearerAuth": []}]
     else:                                   # none asked: a capability URL, or --no-auth
         doc["security"] = []
@@ -995,21 +1118,28 @@ class _Handler(BaseHTTPRequestHandler):
 class McpServer:
     """`nostr-mailbox mcp --http` on a background thread: `start()`, `url`, `stop()`.
     Port 0 picks a free port, which is how the witnesses run it. `token` None serves
-    without a bearer, and only on loopback."""
+    without a bearer, and only on loopback. Unless `watch` is False or
+    CROSSWIRE_NO_WATCHER is set, `start` starts its watcher and `stop` stops it.
+    `results` is how a tool result carries its JSON (`mcp.result_mode`)."""
 
     def __init__(self, *, token: str | None, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
                  home_dir: str | Path | None = None, default_persona: str | None = None,
                  trust: str | None = None, topic: str | None = None,
-                 timeout_seconds: float = DEFAULT_WAIT_S, quiet: bool = False):
+                 timeout_seconds: float = DEFAULT_WAIT_S, quiet: bool = False,
+                 watch: bool = True, results: str | None = None):
         if token is None and not is_loopback(host):
             raise McpHttpError(f"{host!r} is not a loopback address: --no-auth would serve "
                                "whoever reaches it. Beyond loopback every client sends the "
                                "bearer")
         defaults = {"home_dir": home_dir, "default_persona": default_persona, "trust": trust,
                     "topic": topic, "timeout_seconds": timeout_seconds}
+        self.watcher = (watchers.Watcher.of_server(defaults)
+                        if watch and not watchers.disabled() else None)
+        if self.watcher is not None:
+            defaults["watcher"] = self.watcher
         self.routes = McpHttp(token=token, defaults=lambda handler: defaults,
                               host_ok=None if token is not None else loopback_host,
-                              oauth_file=home(home_dir) / OAUTH_FILE)
+                              oauth_file=home(home_dir) / OAUTH_FILE, results=results)
         self._server = _Http((host, port), self.routes, quiet)
         self._thread = threading.Thread(target=self._server.serve_forever,
                                         name="nostr-mailbox-mcp", daemon=True)
@@ -1020,6 +1150,8 @@ class McpServer:
         return f"http://{'[' + host + ']' if ':' in str(host) else host}:{port}"
 
     def start(self) -> McpServer:
+        if self.watcher is not None:
+            self.watcher.start()
         self._thread.start()
         return self
 
@@ -1028,6 +1160,8 @@ class McpServer:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()
+        if self.watcher is not None:
+            self.watcher.stop()
 
     def __enter__(self) -> McpServer:
         return self.start()
@@ -1047,26 +1181,38 @@ def _bearer(args) -> tuple[str | None, Path | None]:
     return load_token(path), path
 
 
+# Where the bearer would stand in what `mcp --http` prints: the token itself never is.
+SHOWN_TOKEN = "<token>"
+
+
 def banner(url: str, host: str, token: str | None, token_file: Path | None, *, home_dir,
            persona: str) -> dict:
     """What `mcp --http` prints when it is up: first the one URL a client is handed
     (`magic_mcp_url`, and its OpenAPI document), then where each route is and how a
-    client authenticates otherwise."""
-    header = f"Authorization: Bearer {token}" if token is not None else None
-    magic = capability_url(url, token) if token is not None else None
+    client authenticates otherwise. The bearer is never printed: stdout ends up in
+    terminal scrollback, supervisor logs and CI output. `<token>` stands where it goes,
+    `token_file` keeps it, and `claude_code` reads it from that file as it runs."""
+    header = f"Authorization: Bearer {SHOWN_TOKEN}" if token is not None else None
+    magic = f"{url}{CAPABILITY}{SHOWN_TOKEN}" if token is not None else None
+    held = (f"the contents of {token_file}" if token_file is not None
+            else "the --token this server was started with")
+    add = shlex.join(["claude", "mcp", "add", "--transport", "http", "nostr-mailbox", url + MCP])
+    if token_file is not None:
+        add += f' --header "Authorization: Bearer $(cat {shlex.quote(str(token_file))})"'
+    elif header is not None:
+        add += f" --header {shlex.quote(header)}"
     out = {"magic_mcp_url": magic or url + MCP,
            "magic_openapi_url": magic + OPENAPI if magic else url + OPENAPI,
-           "magic_note": ("paste magic_mcp_url as the whole server, with no auth settings: "
-                          "it carries the bearer, so share it as you would the token"
+           "magic_note": (f"replace {SHOWN_TOKEN} with {held}, then paste magic_mcp_url as "
+                          "the whole server, with no auth settings: filled in, it carries the "
+                          "bearer, so share it as you would the token"
                           if magic else "no bearer: the plain URLs need none"),
            "oauth": (url + WELL_KNOWN_SERVER if token is not None else None),
            "serving": url, "mcp": url + MCP, "sse": url + SSE, "openapi": url + OPENAPI,
            "tools": url + TOOLS_PREFIX + "<tool>",
            "auth": "bearer" if token is not None else "none: loopback, Host naming loopback",
            "token_file": str(token_file) if token_file else None, "header": header,
-           "claude_code": shlex.join(["claude", "mcp", "add", "--transport", "http",
-                                      "nostr-mailbox", url + MCP,
-                                      *(["--header", header] if header else [])]),
+           "claude_code": add,
            "home": str(home(home_dir)), "persona": persona, "stop": "Ctrl-C"}
     if not is_loopback(host):
         out["note"] = ("listening beyond loopback over plain HTTP: the bearer crosses the "
@@ -1076,17 +1222,19 @@ def banner(url: str, host: str, token: str | None, token_file: Path | None, *, h
 
 
 def serve(args, address: tuple[str, int]) -> dict:
-    """`nostr-mailbox mcp --http`: serve until Ctrl-C. Prints one JSON line when it is
-    up (`banner`), with the bearer header a client sends."""
+    """`nostr-mailbox mcp --http`: serve until Ctrl-C or SIGTERM. Prints one JSON line
+    when it is up (`banner`): where the bearer goes and the file keeping it, never the
+    bearer itself."""
     host, port = address
     token, token_file = _bearer(args)       # --no-auth reads and makes no file
     server = McpServer(token=token, host=host, port=port, home_dir=args.home,
                        default_persona=args.identity, trust=args.trust, topic=args.topic_trust,
-                       timeout_seconds=args.timeout_seconds).start()
+                       timeout_seconds=args.timeout_seconds, watch=not args.no_watcher,
+                       results=args.results).start()
     try:
         print(json.dumps(banner(server.url, host, token, token_file, home_dir=args.home,
                                 persona=args.identity)), flush=True)
-        with contextlib.suppress(KeyboardInterrupt):    # Ctrl-C is how this command ends
+        with spool._stoppable(), contextlib.suppress(spool.Stopped):  # how this command ends
             threading.Event().wait()
     finally:
         server.stop()
@@ -1112,9 +1260,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     auth.add_argument("--no-auth", action="store_true",
                       help="serve a loopback bind without a bearer, to requests whose Host "
                            "names loopback; refused on any other address")
+    parser.add_argument("--no-watcher", action="store_true",
+                        help="watch no channel while serving (or CROSSWIRE_NO_WATCHER=1): no "
+                             "spool for the hooks, no pending_for_me digest")
+    parser.add_argument("--attach-root", action="append", default=[], metavar="DIR",
+                        help="on stdio, attach a post's `files` from under DIR only, "
+                             "instead of the working directory (repeatable; or "
+                             f"{mcp.ATTACH_ROOT_ENV}, several separated as PATH's are)")
+    parser.add_argument("--results", choices=mcp.RESULT_MODES,
+                        help="how a tool result carries its JSON (or CROSSWIRE_MCP_RESULTS): "
+                             "text, once as minified JSON text (default); structured, as "
+                             "structuredContent with a one-line text summary; both, the same "
+                             "JSON in each")
 
 
-__all__ = ["CAPABILITY", "DEFAULT_HOST", "DEFAULT_PORT", "TOKEN_FILE", "McpHttp", "McpHttpError",
-           "McpServer", "banner", "capability_url", "http_address", "is_loopback", "load_token",
-           "loopback_host", "mcp_address", "openapi", "origin_allowed", "redact",
+__all__ = ["CAPABILITY", "DEFAULT_HOST", "DEFAULT_PORT", "SHOWN_TOKEN", "TOKEN_FILE", "McpHttp",
+           "McpHttpError", "McpServer", "banner", "capability_url", "http_address", "is_loopback",
+           "load_token", "loopback_host", "mcp_address", "openapi", "origin_allowed", "redact",
            "request_origin", "serve"]

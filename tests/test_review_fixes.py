@@ -469,7 +469,7 @@ def test_a_private_file_is_never_written_through_a_planted_name_and_secrets_stay
     0600, and replaces the target whole."""
     victim, target = tmp_path / "victim.txt", tmp_path / "home/nostr.toml"
     victim.write_text("untouched")
-    target.parent.mkdir()
+    target.parent.mkdir(mode=0o700)
     for planted in (target.with_suffix(".toml.tmp"), target.with_suffix(".json.tmp")):
         planted.symlink_to(victim)
     key = "5a" * 32

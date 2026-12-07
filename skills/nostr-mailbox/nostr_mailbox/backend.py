@@ -33,18 +33,21 @@ import re
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from . import bech32, nip44, origin
 from . import keyring as keyrings
-from . import nip44
 from .blossom import Blob, BlossomClient
 from .event import DEFAULT_WAIT_S, Clock, Event, NostrError, now, supersedes
 from .identity import Signer
+from .output import PEER
 from .profile import (
     EVERY_SEAT,
     MAX_EVENT_BYTES,
+    PROFILE_KIND,
     Checkpoint,
     Claim,
     Condition,
@@ -59,8 +62,10 @@ from .profile import (
     Route,
     Trust,
     admit,
+    decrypt_record,
     encode,
     fields,
+    profile_name,
     resolve_directives,
     slug,
 )
@@ -69,12 +74,23 @@ from .relay import RelayClient
 INBOX, BUS = "inbox", "bus"
 TERMINAL_DISPOSITIONS = ("handled", "ignored", "rejected")      # the mailbox wire's own
 DISPOSITIONS = (*TERMINAL_DISPOSITIONS, "deferred")             # deferred stays pending
+# How much a message asks of whoever it reaches, least first. It rides inside the
+# encrypted payload, never in a tag, and is written only when its author set it.
+URGENCIES = ("fyi", "action", "blocker")
+# The kinds that ask for action when their author set no urgency.
+ACTION_KINDS = ("handoff", "question", "alert")
 _MESSAGE_KIND = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")          # the mailbox wire's rule
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# What a post may name as reply_to: a whole event id or a prefix of at least 8 hex digits,
+# resolved against the channel before anything is signed (`resolve_reply`).
+REPLY_REF = re.compile(r"^[0-9a-f]{8,64}$")
 # The mailbox skill's compaction tripwire (its rule 2.5): a target holding this many
 # unhandled pointers, or one this old, is due for one coherent sweep.
 COMPACTION_MAX_ITEMS = 5
 COMPACTION_MAX_AGE_HOURS = 48.0
+# The v0.4 contract's shortest `to` entry that names a session by a prefix of its id:
+# the length of the short ids this client and the Worker print.
+SESSION_PREFIX_MIN = 8
 
 
 class NotAuthorized(ProfileError):
@@ -101,6 +117,15 @@ class UnknownMessage(ProfileError):
     """No such message on the topic."""
 
 
+class ReplyNotFound(ProfileError):
+    """A post's reply_to names no one message on its channel: none, or several (a short
+    prefix). `candidates` are the ids it might have meant."""
+
+    def __init__(self, message: str, *, candidates: list[str] = ()):
+        super().__init__(message)
+        self.candidates = list(candidates)
+
+
 class PartialBatch(NostrError):
     """A command over several ids that stopped part-way. It says which ids completed,
     which one failed and why, and which were never tried: re-running the same command
@@ -112,16 +137,76 @@ class PartialBatch(NostrError):
         self.error, self.remaining = error, remaining
 
 
+def normalize_to(entries) -> tuple[str, ...]:
+    """The seats (or npubs) a message is addressed to, as the wire holds them: each
+    entry trimmed, one leading `@` dropped, trimmed again; an empty entry refused;
+    duplicates dropped, first seen kept. Case is kept as written: matching ignores it."""
+    if isinstance(entries, str) or not isinstance(entries, (list, tuple)):
+        raise ProfileError("to is a list of seat names or npubs")
+    names = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ProfileError("each to entry is a seat name or an npub")
+        name = entry.strip()
+        if name.startswith("@"):
+            name = name[1:].strip()
+        if not name:
+            raise ProfileError("a to entry is empty")
+        names.append(name)
+    return tuple(dict.fromkeys(names))
+
+
+def normalize_meta(raw) -> dict[str, str]:
+    """A message's `meta` as the wire holds it: only `origin.META_KEYS`, each a string,
+    trimmed, non-empty and at most `origin.META_MAX_CHARS` characters. None or {} is no
+    meta; anything else is refused, on write and on read alike."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProfileError(f"meta is an object of {', '.join(origin.META_KEYS)}")
+    unknown = sorted(set(raw) - set(origin.META_KEYS))
+    if unknown:
+        raise ProfileError(f"meta keys {unknown} are not among {list(origin.META_KEYS)}")
+    out = {}
+    for key in origin.META_KEYS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ProfileError(f"meta.{key} is a non-empty string")
+        value = value.strip()
+        if len(value) > origin.META_MAX_CHARS:
+            raise ProfileError(f"meta.{key} is {len(value)} characters, over "
+                               f"{origin.META_MAX_CHARS}")
+        out[key] = value
+    return out
+
+
+def iso(stamp: int) -> str:
+    """A signed `created_at` as ISO-8601 UTC, to the second: 2026-12-02T15:00:00Z."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+
+
 @dataclass(frozen=True)
 class Message:
     """One mailbox message. The fields above the line are what an author writes; the
-    transport fills the rest from the signed event when a message is read."""
+    transport fills the rest from the signed event when a message is read.
+
+    `to` (seat names or npubs), `urgency` (`URGENCIES`) and `meta` (where it was
+    written from, and by whom: `origin`) ride inside the encrypted payload, and only
+    when set: a message without them is the v0.2 message, byte for byte, so a v0.2
+    reader still reads it. A `meta` key is likewise there only when its author said it:
+    one without `owner`, `agent` or `workspace` is the v0.4 meta."""
     body: str
     kind: str = "message"
     subject: str = ""
     refs: tuple[str, ...] = ()
     reply_to: str | None = None
+    to: tuple[str, ...] = ()
+    urgency: str | None = None
+    meta: dict[str, str] = field(default_factory=dict, hash=False)
     # ---- set on read
+    operator_signed: bool = field(default=False, kw_only=True)
     id: str | None = None
     topic: str | None = None
     author: str | None = None
@@ -135,21 +220,135 @@ class Message:
             raise ProfileError(f"message kind {self.kind!r} must match {_MESSAGE_KIND.pattern}")
         if self.reply_to is not None and not _HEX64.fullmatch(self.reply_to):
             raise ProfileError("reply_to is the id of the message answered")
+        object.__setattr__(self, "to", normalize_to(self.to))
+        if self.urgency is not None and self.urgency not in URGENCIES:
+            raise ProfileError(f"urgency {self.urgency!r} must be one of {URGENCIES}")
+        object.__setattr__(self, "meta", normalize_meta(self.meta))
 
     @property
     def said(self) -> tuple:
-        """What the author wrote: the identity of the message under its key."""
-        return self.body, self.kind, self.subject, self.refs, self.reply_to
+        """What the author wrote: the identity of the message under its key. `meta` is
+        part of it only when set, so a v0.3 message says what it always said."""
+        said = (self.body, self.kind, self.subject, self.refs, self.reply_to, self.to,
+                self.urgency)
+        return (*said, tuple(sorted(self.meta.items()))) if self.meta else said
+
+    @property
+    def session_id(self) -> str | None:
+        """The session that wrote it, when its author said."""
+        return self.meta.get("session_id")
+
+    @property
+    def effective_urgency(self) -> str:
+        """The urgency the author set, else what the message's shape implies: a handoff,
+        a question or an alert asks for action, a note is fyi, and anything else asks
+        for action when it is addressed (`to`) or answers a message (`reply_to`), else
+        is fyi. Worked out on read and never stored."""
+        if self.urgency is not None:
+            return self.urgency
+        if self.kind in ACTION_KINDS:
+            return "action"
+        if self.kind == "note":
+            return "fyi"
+        return "action" if self.to or self.reply_to else "fyi"
 
     def to_payload(self, key: str) -> dict:
-        return {"body": self.body, "kind": self.kind, "subject": self.subject,
-                "refs": list(self.refs), "reply_to": self.reply_to, "key": key}
+        payload = {"body": self.body, "kind": self.kind, "subject": self.subject,
+                   "refs": list(self.refs), "reply_to": self.reply_to, "key": key}
+        return {**payload, **self.addressing()}
+
+    def addressing(self) -> dict:
+        """`to`, `urgency` and `meta`, each only when set: what a v0.2 message never
+        carries."""
+        out: dict = {}
+        if self.to:
+            out["to"] = list(self.to)
+        if self.urgency is not None:
+            out["urgency"] = self.urgency
+        if self.meta:
+            out["meta"] = dict(self.meta)
+        return out
+
+    def provenance(self) -> dict:
+        return {"authority": PEER, **({"operator_signed": True} if self.operator_signed else {})}
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "topic": self.topic, "author": self.author,
-                "created_at": self.created_at, "kind": self.kind, "subject": self.subject,
-                "body": self.body, "refs": list(self.refs), "reply_to": self.reply_to,
-                "key": self.key}
+        when = {} if self.created_at is None else {"at_iso": iso(self.created_at)}
+        return {**self.provenance(), "id": self.id, "topic": self.topic, "author": self.author,
+                "created_at": self.created_at, **when, "kind": self.kind,
+                "subject": self.subject, "body": self.body, "refs": list(self.refs),
+                "reply_to": self.reply_to, **self.addressing(), "key": self.key}
+
+
+@dataclass(frozen=True)
+class Relevance:
+    """Which of a channel's peer messages one seat keeps. `kinds`, when given, keeps
+    only those kinds. `for_me` keeps only what is for this seat: a message whose `to`
+    names the seat (any case), this signer (npub or hex key), this harness, or this
+    session (its id, or a prefix of it of at least 8 characters, any case); one that
+    replies to a message this session wrote on the channel; or a blocker. Unaddressed
+    chatter and messages addressed only to other seats are left out. Both conditions
+    must hold."""
+    seat: str
+    pubkey: str
+    for_me: bool = False
+    kinds: frozenset[str] | None = None
+    session_id: str | None = None
+    harness: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kinds is not None and not self.kinds:
+            raise ProfileError("kinds is empty: it would keep nothing; leave it out to keep "
+                               "every kind")
+
+    @property
+    def filters(self) -> bool:
+        return self.for_me or self.kinds is not None
+
+    @cached_property
+    def names(self) -> frozenset[str]:
+        """What a `to` entry may say to name this seat, lowercased."""
+        npub = bech32.encode(bech32.NPUB, bytes.fromhex(self.pubkey))
+        names = {self.seat.lower(), npub, self.pubkey}
+        if self.harness:
+            names.add(self.harness.lower())
+        if self.session_id:
+            names.add(self.session_id.lower())
+        return frozenset(names)
+
+    def names_me(self, entry: str) -> bool:
+        said = entry.lower()
+        if said in self.names:
+            return True
+        return (self.session_id is not None and len(said) >= SESSION_PREFIX_MIN
+                and self.session_id.lower().startswith(said))
+
+    def keeps(self, message: Message, own: frozenset[str] | set[str]) -> bool:
+        """`own`: the canonical ids of the messages this session wrote on the channel
+        (`NostrRelayChannelBackend.own`)."""
+        if self.kinds is not None and message.kind not in self.kinds:
+            return False
+        if not self.for_me:
+            return True
+        return (any(self.names_me(entry) for entry in message.to)
+                or (message.reply_to is not None and message.reply_to in own)
+                or message.urgency == "blocker")
+
+
+def own_ids(signed: Iterable[Message], session_id: str | None) -> frozenset[str]:
+    """Which of the messages this key signed are a reader's own: every one when the
+    reader has no session, else those naming its session or none
+    (`NostrRelayChannelBackend.own`)."""
+    return frozenset(m.id for m in signed
+                     if session_id is None or m.session_id in (None, session_id))
+
+
+def kept(unsettled: Iterable[Message], own: frozenset[str], keep: Relevance | None, *,
+         deliver_own: bool = False) -> list[Message]:
+    """A reader's pending messages: the unsettled ones that are not its own (unless
+    `deliver_own`), and that `keep` keeps."""
+    return [m for m in unsettled if (deliver_own or m.id not in own)
+            and (keep is None or keep.keeps(m, own))]
 
 
 @dataclass(frozen=True)
@@ -217,12 +416,20 @@ class CampaignSession:
         self.declared = trust
         if keyring is not None:
             keyring.held_by(signer)
+            if (keyring.name, keyring.campaign, keyring.relay) != (
+                    trust.keyring, trust.campaign, trust.relay_auth_url or trust.relay):
+                raise ProfileError("keyring does not belong to this topic, campaign and relay")
         self.keyring, self.sync_keys = keyring, sync_keys
         self.key_sync: dict | None = None
         self.relay = RelayClient(trust.relay, signer, timeout_s=timeout_s,
                                  allow_cleartext=trust.allow_cleartext, clock=clock,
-                                 auth_url=trust.relay_auth_url)
+                                 auth_url=trust.relay_auth_url, vpn_only=trust.vpn_only,
+                                 relay_pubkey=trust.relay_pubkey)
         self.rejected: list[tuple[str, str]] = []
+        # Events read on an ungrouped campaign root that carry a NIP-29 group (`h`) tag:
+        # a topic's records, which share the root's routing tags. Never admitted, and
+        # counted here rather than listed one by one in `rejected`.
+        self.skipped_grouped: set[str] = set()
         self._blobs: BlossomClient | None = None
         self._load_ring()
 
@@ -263,13 +470,29 @@ class CampaignSession:
     def pubkey(self) -> str:
         return self.relay.pubkey
 
+    def profile_names(self, pubkeys: Iterable[str]) -> dict[str, str]:
+        """The name each of `pubkeys` gave itself on this relay: its newest NIP-01
+        kind 0 event (`profile.profile_name`), for those that have one. One read, of
+        cleartext the relay already holds; this client writes none. Like `meta.owner`
+        it is the key's own word: shown as what it said, never as who holds the key."""
+        authors = sorted(set(pubkeys))
+        if not authors:
+            return {}
+        newest: dict[str, Event] = {}
+        for event in self.relay.query_all({"kinds": [PROFILE_KIND], "authors": authors}):
+            held = newest.get(event.pubkey)
+            if held is None or supersedes(event, held):
+                newest[event.pubkey] = event
+        named = {pubkey: profile_name(event.content) for pubkey, event in newest.items()}
+        return {pubkey: name for pubkey, name in named.items() if name}
+
     def blobs(self) -> BlossomClient:
         """The campaign's blob store: its declared origin, or the relay's own."""
         if self._blobs is None:
             self._blobs = BlossomClient(
                 self.trust.blossom_origin, self.signer, server=self.trust.blossom_server,
                 timeout_s=self.timeout_s, allow_cleartext=self.trust.allow_cleartext,
-                clock=self.clock)
+                vpn_only=self.trust.vpn_only, clock=self.clock)
         return self._blobs
 
     # ------------------------------------------------- blobs under the epoch keys
@@ -322,13 +545,25 @@ class CampaignSession:
         return self.relay.sign(int(kind), [*self.trust.tags(topic), *tags],
                                encode(self.trust, record_type, payload), created_at=created_at)
 
+    @property
+    def event_cap(self) -> int:
+        """The largest event this campaign sends on this relay: `MAX_EVENT_BYTES`, or
+        less when the relay's advertised max_message_length cannot carry that much."""
+        return self.relay.event_cap(MAX_EVENT_BYTES)
+
     def publish_record(self, event: Event, record_type: str) -> Event:
-        size = event.wire_bytes
-        if size > MAX_EVENT_BYTES:
+        size, cap = event.wire_bytes, self.event_cap
+        if size > cap:
+            why = (f"the {cap:,} bytes {self.trust.relay} has room for (it advertises "
+                   f"max_message_length {self.relay.limits().max_message_length:,}; the "
+                   f"campaign's own cap is {MAX_EVENT_BYTES:,})" if cap < MAX_EVENT_BYTES
+                   else f"the {MAX_EVENT_BYTES:,}-byte campaign event cap")
             raise EventTooLarge(
-                f"this {record_type} is {size:,} bytes, {100 * size / MAX_EVENT_BYTES:.0f}% "
-                f"of the {MAX_EVENT_BYTES:,}-byte campaign event cap; nothing was sent. "
-                "Upload the body as a blob and send its sha256")
+                f"this {record_type} is {size:,} bytes, {100 * size / cap:.0f}% of {why}; "
+                "nothing was sent. Upload the body as a blob and send its sha256",
+                size=size, cap=cap)
+        if self.trust.require_encryption:
+            decrypt_record(event, self.trust.ring)
         self.relay.publish(event)
         return event
 
@@ -342,9 +577,14 @@ class CampaignSession:
                      topic: str | None = None) -> list[tuple[Event, T]]:
         """Each event through the one receive-side boundary: the size cap, the
         campaign envelope, then the record's own shape and its tags. What fails any of
-        them goes to `rejected` with the reason; the rest is returned."""
+        them goes to `rejected` with the reason; the rest is returned. On an ungrouped
+        root, an event with a group tag belongs to a topic: it is skipped and counted in
+        `skipped_grouped`, never admitted."""
         out = []
         for event in events:
+            if self.trust.group is None and event.values("h"):
+                self.skipped_grouped.add(event.id)
+                continue
             try:
                 payload = admit(event, self.trust, kind=kind, record_type=record_type,
                                 topic=topic)
@@ -683,8 +923,13 @@ class NostrRelayChannelBackend:
     """`ChannelBackend` over a private, invite-gated Nostr relay."""
     name = "nostr-relay"
 
-    def __init__(self, session: CampaignSession, *, deliver_own: bool = False):
+    def __init__(self, session: CampaignSession, *, deliver_own: bool = False,
+                 session_id: str | None = None):
+        """`session_id`: the session this reader is. With one, only this key's messages
+        from that session (or that name none) are its own; another session's, signed
+        with the same key, reach it as a peer's do."""
         self.session, self.deliver_own = session, deliver_own
+        self.session_id = session_id
 
     @property
     def _trust(self) -> Trust:
@@ -700,7 +945,8 @@ class NostrRelayChannelBackend:
     def _message(self, topic: str) -> Callable[[Event, dict], Message]:
         def parse(event: Event, payload: dict) -> Message:
             got = fields(payload, {"body": str, "kind": str, "key": str},
-                         {"subject": str, "refs": list, "reply_to": str})
+                         {"subject": str, "refs": list, "reply_to": str, "to": list,
+                          "urgency": str, "meta": dict})
             if not got["key"]:
                 raise ProfileError("empty idempotency key")
             if event.values("i") != [self._key_tag(topic, got["key"])]:
@@ -710,8 +956,11 @@ class NostrRelayChannelBackend:
                 raise ProfileError("e tag does not match reply_to")
             return Message(body=got["body"], kind=got["kind"],
                            subject=got.get("subject", ""), refs=tuple(got.get("refs", ())),
-                           reply_to=reply, id=event.id, topic=topic, author=event.pubkey,
-                           created_at=event.created_at, key=got["key"])
+                           reply_to=reply, to=tuple(got.get("to", ())),
+                           urgency=got.get("urgency"), meta=got.get("meta"), id=event.id,
+                           operator_signed=event.pubkey in self._trust.operator_pubkeys,
+                           topic=topic,
+                           author=event.pubkey, created_at=event.created_at, key=got["key"])
         return parse
 
     @staticmethod
@@ -817,6 +1066,14 @@ class NostrRelayChannelBackend:
         return self.session.publish(Kind.MESSAGE, "message", message.to_payload(key),
                                     topic=topic, tags=tags)
 
+    def posted(self, topic: str, key: str) -> tuple[Event, Message] | None:
+        """The canonical message this key already carries from this signer, if any: a
+        retry can find what it posted before doing anything again (uploading files)."""
+        found = self.session.records(
+            Kind.MESSAGE, "message", self._message(topic), topic=topic,
+            where={"authors": [self.session.pubkey], "#i": [self._key_tag(topic, key)]})
+        return found[0] if found else None
+
     def post(self, topic: str, message: Message, *, key: str) -> Receipt:
         """Publish `message` once under `key`. The receipt names the canonical event:
         if this key was used before, or another writer with this key got there first,
@@ -853,27 +1110,142 @@ class NostrRelayChannelBackend:
                        detail="another writer with this key published first; its event is "
                               "the canonical one")
 
-    def _pending(self, topic: str, seat: str) -> list[Message]:
+    def _unsettled(self, topic: str, seat: str, after: str | None = None
+                   ) -> tuple[list[Message], list[Message]]:
+        """The messages on `topic` that `seat` has not settled, oldest first (from
+        `after`, and this key's own among them), and every message of the journal this
+        key signed: what decides, for any session, which of them are its own."""
         journal = self._read(topic, self._seal(topic))
         done = {journal.alias.get(got["msg_id"], got["msg_id"])
                 for _, got in self._acks(topic, {"authors": [self.session.pubkey]})
                 if got["seat"] == seat and self._settles(topic, got)}
-        return [m for m in journal.messages
-                if m.id not in done and (self.deliver_own or m.author != self.session.pubkey)]
+        start = 0
+        if after is not None:
+            after = journal.alias.get(after, after)
+            position = next((i for i, m in enumerate(journal.messages) if m.id == after), None)
+            if position is None:
+                raise UnknownMessage(f"no message {after[:12]}… on topic {topic!r} to "
+                                     "continue from")
+            start = position + 1
+        signed = [m for m in journal.messages if m.author == self.session.pubkey]
+        return [m for m in journal.messages[start:] if m.id not in done], signed
 
-    def watch(self, topic: str, seat: str, *, wait_s: float) -> list[Message]:
+    def _pending(self, topic: str, seat: str, after: str | None = None,
+                 keep: Relevance | None = None) -> list[Message]:
+        unsettled, signed = self._unsettled(topic, seat, after)
+        own = own_ids(signed, self.session_id)
+        return kept(unsettled, own, keep, deliver_own=self.deliver_own)
+
+    def own(self, message: Message) -> bool:
+        """Did this session write `message`? Its key signed it and, when this reader
+        has a session, it names that session or none."""
+        if message.author != self.session.pubkey:
+            return False
+        return self.session_id is None or message.session_id in (None, self.session_id)
+
+    def resolve_reply(self, topic: str, ref: str) -> str:
+        """The event id `ref` names on `topic`: a whole id, or a prefix of at least 8 hex
+        digits that only one message there starts with (`REPLY_REF`). Any copy's id
+        counts; a prefix is answered with its message's canonical id, and a whole id
+        stands as given. Refused, before anything is signed, when no message or more
+        than one matches: a reply to an id nobody can read is a thread lost."""
+        ref = ref.strip().lower() if isinstance(ref, str) else ref
+        if not isinstance(ref, str) or not REPLY_REF.fullmatch(ref):
+            raise ReplyNotFound(f"reply_to {ref!r} is not an event id: give the 64 hex "
+                                "digits of the message answered, or at least its first 8")
+        journal = self._read(topic, self._seal(topic))
+        if ref in journal.alias:
+            return ref
+        found = sorted({journal.alias[i] for i in journal.alias if i.startswith(ref)})
+        if len(found) == 1:
+            return found[0]
+        if found:
+            raise ReplyNotFound(f"reply_to {ref!r} is the start of {len(found)} messages on "
+                                f"{topic!r} ({', '.join(i[:16] for i in found)}): give more "
+                                "digits", candidates=found)
+        near = sorted({journal.alias[i] for i in journal.alias if i.startswith(ref[:8])})
+        hint = (f"; {', '.join(i[:16] for i in near)} start{'s' if len(near) == 1 else ''} "
+                f"with its first 8 digits, so the rest of the id may be miscopied"
+                if near else "; read the channel to copy the id whole")
+        raise ReplyNotFound(f"reply_to {ref[:16]}{'…' if len(ref) > 16 else ''} is no "
+                            f"message on {topic!r}{hint}. Nothing was sent", candidates=near)
+
+    def pending(self, topic: str, seat: str, *, keep: Relevance | None = None
+                ) -> list[Message]:
+        """What `watch` would return at once: the messages on `topic` that `seat` has
+        not settled, oldest first, those `keep` keeps."""
+        slug(seat, "seat")
+        return self._pending(topic, seat, keep=keep)
+
+    def watch(self, topic: str, seat: str, *, wait_s: float,
+              after: str | None = None, keep: Relevance | None = None) -> list[Message]:
         """Messages on `topic` that `seat` has not settled, oldest first. With none
         pending, waits up to `wait_s` for the next one. The live subscription opens
         before history is read, so nothing can arrive unseen between the two. Delivery
-        is at least once: a message stays pending until this seat acks it."""
+        is at least once: a message stays pending until this seat acks it.
+
+        `after` continues a pass from a message already delivered: only what stands
+        after it in the journal. That is an exact position, and a pass that uses it can
+        miss a message that sorts before it (a late arrival stamped in an earlier
+        second). Such a message stays pending, so the next pass without `after` delivers
+        it: nothing pending is lost, only deferred to the next pass.
+
+        `keep` (`Relevance`) filters inside the wait: a message it leaves out neither
+        returns nor ends the wait."""
         slug(seat, "seat")
         deadline = time.monotonic() + wait_s
         flt = {"kinds": [int(Kind.MESSAGE)], **self._trust.scope(topic)}
         with self.session.relay.subscribe_live(flt) as live:
-            pending = self._pending(topic, seat)
+            pending = self._pending(topic, seat, after, keep)
             while not pending and live.wait(deadline) is not None:
-                pending = self._pending(topic, seat)
+                pending = self._pending(topic, seat, after, keep)
         return pending
+
+    def follow(self, topic: str, seat: str, *, keep: Relevance | None = None,
+               deadline: float | None = None) -> Iterator[list[Message]]:
+        """`pending`, now and again after every message or ack that lands on `topic`
+        (so a settlement shows as soon as it is made), until `deadline` (a
+        `time.monotonic()` instant; None: for as long as the connection lives). Events
+        that land together are read as one change. The live subscription opens before
+        the first read, so nothing lands unseen between the two."""
+        with contextlib.closing(self.tail(topic, seat, deadline=deadline)) as passes:
+            for unsettled, signed in passes:
+                yield kept(unsettled, own_ids(signed, self.session_id), keep,
+                           deliver_own=self.deliver_own)
+
+    def tail(self, topic: str, seat: str, *, deadline: float | None = None
+             ) -> Iterator[tuple[list[Message], list[Message]]]:
+        """`follow` before any reader's filter: each pass is what `seat` has not settled
+        on `topic` (this key's own messages among it) and every message this key signed
+        there, so that one live subscription serves readers of several sessions, each
+        taking its own (`own_ids`) and what it keeps (`kept`)."""
+        slug(seat, "seat")
+        with contextlib.closing(self.changes(topic, deadline=deadline)) as passes:
+            for _ in passes:
+                yield self._unsettled(topic, seat)
+
+    def changes(self, topic: str, *, deadline: float | None = None) -> Iterator[None]:
+        """Once at once, then once after every message or ack that lands on `topic`, until
+        `deadline` (a `time.monotonic()` instant; None: for as long as the connection
+        lives). Events that land together are one change. The live subscription opens
+        before the first pass, so nothing lands unseen between a pass and the next."""
+        flt = {"kinds": [int(Kind.MESSAGE), int(Kind.ACK)], **self._trust.scope(topic)}
+        with self.session.relay.subscribe_live(flt) as live:
+            while True:
+                yield
+                if live.wait(deadline) is None:
+                    return
+                while live.wait(time.monotonic()) is not None:
+                    pass                            # already here: one read covers them
+
+    def journal(self, topic: str) -> tuple[list[Message], list[tuple[Event, dict]]]:
+        """The whole journal, oldest first, as `history` gives it, and every ack on it by
+        any key (well formed, of this campaign), each naming its message's canonical id:
+        what a reader shows, settled or not, without consuming anything."""
+        journal = self._read(topic, self._seal(topic))
+        acks = [(event, {**got, "msg_id": journal.alias.get(got["msg_id"], got["msg_id"])})
+                for event, got in self._acks(topic, {})]
+        return journal.messages, acks
 
     def _canonical(self, topic: str, msg_id: str) -> str:
         """The canonical id of the message `msg_id` is a copy of."""
@@ -892,6 +1264,14 @@ class NostrRelayChannelBackend:
             result_ref: str | None = None, note: str | None = None) -> Receipt:
         """Record what `seat` did with a message. The first settlement stands: acking
         again, with whatever disposition, returns the recorded one."""
+        return self.settle(topic, seat, msg_id, disposition=disposition,
+                           result_ref=result_ref, note=note)[1]
+
+    def settle(self, topic: str, seat: str, msg_id: str, *, disposition: str,
+               result_ref: str | None = None, note: str | None = None
+               ) -> tuple[str, Receipt]:
+        """`ack`, and the canonical id of the message it settled (`msg_id` may name a
+        copy of it). The receipt's `id` is the ack event, never the message."""
         slug(seat, "seat")
         if disposition not in DISPOSITIONS:
             raise ProfileError(f"disposition {disposition!r} must be one of {DISPOSITIONS}")
@@ -903,10 +1283,11 @@ class NostrRelayChannelBackend:
             return next(((event, got) for event, got in self._acks(topic, mine)
                          if got["seat"] == seat and self._settles(topic, got)), None)
 
-        def receipt(event: Event, got: dict, detail: str) -> Receipt:
-            return Receipt(backend=self.name, topic=topic, id=event.id, accepted=True,
-                           duplicate=bool(detail), detail=detail, bytes_used=event.wire_bytes,
-                           disposition=got["disposition"], result_ref=got.get("result_ref"))
+        def receipt(event: Event, got: dict, detail: str) -> tuple[str, Receipt]:
+            return target, Receipt(
+                backend=self.name, topic=topic, id=event.id, accepted=True,
+                duplicate=bool(detail), detail=detail, bytes_used=event.wire_bytes,
+                disposition=got["disposition"], result_ref=got.get("result_ref"))
 
         first = recorded()
         if first is not None:
@@ -960,6 +1341,16 @@ class NostrRelayChannelBackend:
         return iter([m for m in journal.messages
                      if m.created_at >= boundary and m.id not in skip])
 
+    def message(self, topic: str, msg_id: str) -> Message:
+        """One message of the journal, whole: `msg_id` may name a copy of it, and a
+        message outside a sealed journal is not one of it."""
+        journal = self._read(topic, self._seal(topic))
+        target = journal.alias.get(msg_id, msg_id)
+        found = next((m for m in journal.messages if m.id == target), None)
+        if found is None:
+            raise UnknownMessage(f"no message {msg_id[:12]}… on topic {topic!r}")
+        return found
+
     def seal(self, topic: str) -> Receipt:
         """Close the topic's journal: sign the list of the message ids in it, in order.
         Operator keys only. The list rides in the seal event when it fits the event
@@ -977,7 +1368,7 @@ class NostrRelayChannelBackend:
                    "manifest_sha256": hashlib.sha256(manifest).hexdigest(), "ids": ids}
         event = self.session.sign_record(Kind.SEAL, "seal", payload, topic=topic)
         where = "listed in the seal"
-        if event.wire_bytes > MAX_EVENT_BYTES:
+        if event.wire_bytes > self.session.event_cap:
             self.session.blobs().upload(manifest, content_type="text/plain")
             del payload["ids"]
             event = self.session.sign_record(Kind.SEAL, "seal", payload, topic=topic)

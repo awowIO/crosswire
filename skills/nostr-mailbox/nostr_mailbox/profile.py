@@ -22,7 +22,9 @@ record comes through, and `verify_directive` the one an operator directive does.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -31,8 +33,10 @@ from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlsplit
 
-from . import bech32, nip44
+from . import bech32, nip44, transport, vault
+from ._files import PRIVATE
 from .event import Event, InvalidEvent, NostrError, verify_event
+from .output import safe_text
 
 SCHEMA = "cf.campaign/1"
 TRUST_SCHEMA = "cf.transport/1"
@@ -61,6 +65,7 @@ class Kind(IntEnum):
     PROMOTION = 8890
     MESSAGE = 8891
     EPOCH_KEYS = 8892                   # a NIP-59 rumor only: epoch keys for one keyring
+    INVITE_GRANT = 8893                 # detached signature over an nm1_ bundle
     HEARTBEAT = 28880
     GOAL_HEAD = 38880
     CONDITION_HEAD = 38881
@@ -76,14 +81,47 @@ class DirectiveRejected(ProfileError):
     """Something offered as an operator directive that a seat must not act on."""
 
 
+class NoEpochKey(ProfileError):
+    """A record of a keyring campaign this seat holds no epoch key of: nothing it can
+    read or write there until a key is delivered."""
+
+
 class EventTooLarge(ProfileError):
-    """A record over the campaign event cap."""
+    """A record over the campaign event cap: `size` bytes against `cap`."""
+
+    def __init__(self, message: str, *, size: int | None = None, cap: int | None = None):
+        super().__init__(message)
+        self.size, self.cap = size, cap
 
 
 def slug(value, what: str) -> str:
     if not isinstance(value, str) or not _SLUG.fullmatch(value):
         raise ProfileError(f"{what} {value!r} must match {_SLUG.pattern}")
     return value
+
+
+# NIP-01 user metadata: a key's own name for itself, in cleartext the relay can read.
+# The web console writes one when a member joins under a handle. It is no campaign
+# record: this client reads it (`backend.CampaignSession.profile_names`) and never
+# writes one, since what a seat says of itself travels sealed, in a post's `meta`.
+PROFILE_KIND = 0
+
+
+def profile_name(content: str) -> str | None:
+    """The name a kind 0 event's content gives its key: `display_name`, else `name`, as
+    one line. None when it gives neither, or is not a JSON object: a profile that names
+    nobody is no error. A key's own word, never proof of who holds it."""
+    try:
+        said = json.loads(content)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if not isinstance(said, dict):
+        return None
+    for key in ("display_name", "name"):
+        value = said.get(key)
+        if isinstance(value, str) and value.split():
+            return " ".join(value.split())
+    return None
 
 
 def _url(value, schemes: tuple[str, ...], what: str, *, origin_only: bool):
@@ -178,10 +216,17 @@ class Trust:
     # printed, never compared.
     epoch_keys: EpochKeys | None = field(default=None, compare=False, repr=False)
 
+    invite_pubkeys: frozenset[str] = frozenset()  # delegated grant signers for this topic
+    vpn_only: bool = False
+    require_encryption: bool = False
+    relay_pubkey: str | None = None
+    mcp_persona: str | None = None
+
     _KEYS = frozenset({"schema", "relay", "campaign", "operator_pubkeys", "group",
                        "blossom", "lead_pubkeys", "reviewer_pubkeys", "allow_cleartext",
-                       "relay_auth_url", "campaign_key", "keyring"})
-    _ROSTERS = ("operator_pubkeys", "lead_pubkeys", "reviewer_pubkeys")
+                       "relay_auth_url", "campaign_key", "keyring", "vpn_only",
+                       "require_encryption", "relay_pubkey", "invite_pubkeys", "mcp_persona"})
+    _ROSTERS = ("operator_pubkeys", "lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys")
 
     def __post_init__(self) -> None:
         _url(self.relay, ("ws", "wss"), "relay", origin_only=False)
@@ -190,9 +235,20 @@ class Trust:
         if self.blossom is not None:
             _url(self.blossom, ("http", "https"), "blossom", origin_only=True)
         slug(self.campaign, "campaign")
+        if self.mcp_persona is not None:
+            slug(self.mcp_persona, "mcp_persona")
         if self.campaign_key is not None and (not isinstance(self.campaign_key, str)
                                               or not _HEX64.fullmatch(self.campaign_key)):
             raise ProfileError("campaign_key must be 64 lowercase hex characters (or nsec1…)")
+        for name in ("vpn_only", "require_encryption"):
+            flag = getattr(self, name)
+            if type(flag) is not bool:
+                raise ProfileError(f"{name} must be true or false")
+            object.__setattr__(self, name, transport.enabled(f"CROSSWIRE_{name.upper()}", flag))
+        if self.relay_pubkey is not None:
+            if not isinstance(self.relay_pubkey, str):
+                raise ProfileError("relay_pubkey must be an npub or hex key")
+            object.__setattr__(self, "relay_pubkey", bech32.pubkey_hex(self.relay_pubkey))
         if type(self.allow_cleartext) is not bool:
             raise ProfileError(f"allow_cleartext must be true or false, got "
                                f"{self.allow_cleartext!r}: a quoted \"false\" is a string, "
@@ -209,6 +265,8 @@ class Trust:
         if not self.operator_pubkeys:
             raise ProfileError("operator_pubkeys is empty: a campaign with no operator key "
                                "has nobody who can direct or seal it")
+        if self.invite_pubkeys and (not self.group or self.group != self.keyring):
+            raise ProfileError("invite_pubkeys must be scoped to one topic keyring")
         for roster in self._ROSTERS:
             for key in getattr(self, roster):
                 if not isinstance(key, str) or not _HEX64.fullmatch(key):
@@ -230,7 +288,7 @@ class Trust:
         if self.epoch_keys is not None:
             return self.epoch_keys
         if self.keyring is not None:
-            raise ProfileError(
+            raise NoEpochKey(
                 f"campaign {self.campaign!r} is encrypted with epoch keyring "
                 f"{self.keyring!r}, and this seat holds no key of it yet. If you were "
                 "admitted, `nostr-mailbox topic sync` fetches the keys; if your join is "
@@ -238,6 +296,8 @@ class Trust:
                 "none and writes sealed mail to the topic's keeper instead")
         if self.campaign_key is not None:
             return EpochKeys(self.campaign, {1: self.campaign_key}, 1)
+        if self.require_encryption:
+            raise NoEpochKey("encryption required: provision a campaign key or sync a topic key")
         return None
 
     def with_ring(self, keys: EpochKeys) -> Trust:
@@ -286,22 +346,66 @@ class Trust:
             return cls(relay=raw["relay"], campaign=raw["campaign"], group=raw.get("group"),
                        blossom=raw.get("blossom"), relay_auth_url=raw.get("relay_auth_url"),
                        allow_cleartext=raw.get("allow_cleartext", False),
+                       vpn_only=raw.get("vpn_only", False), relay_pubkey=raw.get("relay_pubkey"),
+                       require_encryption=raw.get("require_encryption", False),
+                       mcp_persona=raw.get("mcp_persona"),
                        campaign_key=ck, keyring=raw.get("keyring"), **rosters)
         except ProfileError as exc:
             raise ProfileError(f"{source}: {exc}") from exc
 
     @classmethod
     def load(cls, path: str | Path) -> Trust:
+        """The declaration in the file at `path`.
+
+        The file pins the relay and the operator keys, and may hold the campaign key, so
+        it is read only when it is a regular file that nobody but its owner may read or
+        write (0600, as this client writes one, or less): checked on the open file, so
+        the file checked is the file read. A looser one is refused with the `chmod` that mends
+        it, and nothing is read from it.
+
+        A `campaign_key` sealed under a home key (`vault`: the home that keeps the file
+        declares a vault) is opened here, so a Trust holds the key itself either way and
+        no caller tells a sealed home from a plaintext one."""
         path = Path(path)
         try:
-            with open(path, "rb") as fh:
+            # never waiting on a FIFO put where a declaration belongs
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
+            try:
+                info = os.fstat(fd)
+                mode = stat.S_IMODE(info.st_mode)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ProfileError(f"{path} is not a regular file, and a transport "
+                                       "declaration is one; nothing was read from it")
+                if os.name == "posix" and mode & ~PRIVATE:  # POSIX only, as the modes are
+                    raise ProfileError(
+                        f"{path} is mode {mode:04o}: a transport declaration pins the relay "
+                        "and the operator keys and may hold the campaign key, so nobody but "
+                        f"its owner may read or write it (chmod 600 {path}). Nothing was "
+                        "read from it")
+                fh = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)                # fdopen never took it
+                raise
+            with fh:
                 raw = tomllib.load(fh)
         except FileNotFoundError as exc:
             raise ProfileError(f"no transport declaration at {path}") from exc
-        except tomllib.TOMLDecodeError as exc:
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
             raise ProfileError(f"{path} is not valid TOML: {exc}") from exc
         except OSError as exc:
             raise ProfileError(f"cannot read {path}: {exc}") from exc
+        key = raw.get("campaign_key")
+        if isinstance(key, str) and vault.is_sealed_value(key):
+            try:
+                raw["campaign_key"] = vault.campaign_key(key, path)
+            except vault.VaultError as exc:
+                raise ProfileError(
+                    f"{path}: its campaign_key is sealed under a home key that only the "
+                    f"machine and user that wrote it hold, and did not open here: {exc}. "
+                    "Where it was written, an invite (`crosswire invite`) hands the key to "
+                    "another seat, and `crosswire vault migrate --to plaintext` writes it "
+                    "back in the clear") from exc
         return cls.from_mapping(raw, source=str(path))
 
     # ---- who may write what
@@ -360,6 +464,8 @@ class Trust:
 
     def scope(self, topic: str | None = None) -> dict:
         """The filter conditions that select this campaign's records."""
+        if self.require_encryption:
+            _ = self.ring  # refuse even an empty history without a key
         flt = {"#t": [self.route(topic)]}
         if self.group:
             flt["#h"] = [self.group]
@@ -499,7 +605,7 @@ class Handoff:
         for key, label in HANDOFF_FIELDS:
             value = getattr(self, key)
             _text(value, f"handoff field {label!r}")
-            clash = [line for line in value.splitlines()
+            clash = [line for line in safe_text(value).splitlines()
                      if line.strip() in _HANDOFF_HEADINGS or line.startswith("<!--")]
             if clash:
                 raise ProfileError(f"handoff field {label!r} carries a line that reads as a "

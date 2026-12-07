@@ -18,8 +18,9 @@ Where the protocol leaves room, it behaves the way the pinned relay
   and `/media/upload`, and a descriptor's URL is the `/media/…` one.
 
 It also runs the switches of the relay.yaml (this repository's own
-`deploy/nostr-relay/relay.yaml` sets `recipientOnlyKinds` and leaves `memberClaims`
-off; `nostr-relay-deploy` turns that on too, a deployment decision):
+`deploy/nostr-relay/relay.yaml` sets `recipientOnlyKinds` and `memberClaims`, as
+`nostr-relay-deploy` does; a LoopbackRelay leaves member claims off unless asked, so a
+witness can show the client against a relay that has them off):
 
 - `recipientOnlyKinds: [1059, 4410, 4411]`: gift wraps and pairwise envelopes are
   served only to a socket authenticated as a key in the event's `p` tags;
@@ -76,11 +77,14 @@ from .event import (
 from .identity import AUTH_KIND, BLOSSOM_AUTH_KIND
 from .relay import INVITE_CLAIM_KIND, INVITE_REQUEST_KIND, MAX_MESSAGE_BYTES, NIP11_ACCEPT
 
+SOFTWARE = "nostr-mailbox loopback relay"
+
 AUTH_SKEW_S = 120           # the freshness window the relay report sets for a NIP-42 proof
 BLOSSOM_SKEW_S = 60         # nmilat nipB7.ClockSkewTolerance
 OUTGOING_BUFFER = 1024      # ncli defaultOutgoingBufferSize: frames queued per client
 MAX_LIMIT = 555_555         # ncli defaultMaxLimit, as it advertises
 MAX_MESSAGE_LENGTH = 1_101_005      # ncli defaultMaxMessageLength
+SUPPORTED_NIPS = (1, 11, 29, 42, 43, 59, 70)
 UPLOAD_PATHS = ("/upload", "/media/upload")
 BLOB_PREFIX = "/media"
 _BLOB_PATH = re.compile(r"^/(media/)?([0-9a-f]{64})(\.[a-z0-9]{1,8})?$")
@@ -243,19 +247,27 @@ class _Connection:
 
 class LoopbackRelay:
     """`page_cap` makes the relay return at most that many stored events per filter
-    whatever the filter asks, the way a relay with a low ceiling would. `public_url` is
-    the name the relay knows itself by when it sits behind another address.
-    `membership_required=False` makes it an open relay that says so in its NIP-11
-    document. `drop_next_ok` makes it store the next event and then cut the connection
-    instead of answering OK: the lost reply a retry has to survive. `member_claims`
-    lets members mint invite codes over the WebSocket (NIP-43 kind 28935)."""
+    whatever the filter asks, the way a relay with a low ceiling would, and advertise it
+    as its NIP-11 `max_limit`. `max_message_length` is the largest client message it
+    reads (advertised, and enforced: a longer one ends the connection, as on a real
+    relay). `public_url` is the name the relay knows itself by when it sits behind
+    another address. `membership_required=False` makes it an open relay that says so in
+    its NIP-11 document; `auth_required=False` makes it one that sends no NIP-42
+    challenge on connect and serves reads to a socket that never authenticated (writes
+    still need an authenticated key). `drop_next_ok` makes it store the next event and
+    then cut the connection instead of answering OK: the lost reply a retry has to
+    survive. `member_claims` lets members mint invite codes over the WebSocket (NIP-43
+    kind 28935). `supported_nips` is what its NIP-11 document lists."""
 
     def __init__(self, *, clock: Clock = time.time, page_cap: int | None = None,
                  public_url: str | None = None, membership_required: bool = True,
-                 member_claims: bool = False):
+                 member_claims: bool = False, auth_required: bool = True,
+                 max_message_length: int = MAX_MESSAGE_LENGTH,
+                 supported_nips: tuple[int, ...] = SUPPORTED_NIPS):
         self.clock, self.page_cap = clock, page_cap
         self.public_url, self.membership_required = public_url, membership_required
-        self.member_claims = member_claims
+        self.member_claims, self.auth_required = member_claims, auth_required
+        self.max_message_length, self.supported_nips = max_message_length, supported_nips
         self.recipient_only_kinds = frozenset(RECIPIENT_ONLY_KINDS)
         self._secret = secp256k1.generate_secret()        # the relay's own key (NIP-11 self)
         self.pubkey = secp256k1.pubkey_gen(self._secret).hex()
@@ -263,6 +275,7 @@ class LoopbackRelay:
         self.members: set[str] = set()
         self.drop_next_ok = False
         self.disconnects: list[str] = []
+        self.heard: list[str] = []          # the verb of every client message, in order
         self.blossom = _Blobs(self._may, lambda: self.clock(), self._blob_host,
                               self._blob_origin)        # one clock, even if it is swapped
         self._invites: dict[str, int] = {}
@@ -289,6 +302,15 @@ class LoopbackRelay:
         for connection in connections:
             connection.finish()
 
+    def drop_connections(self) -> int:
+        """Cut every client connection with no close handshake, as a relay restart or a
+        network blip does, and keep accepting new ones. Returns how many were cut."""
+        with self._lock:
+            connections = list(self._connections)
+        for connection in connections:
+            connection.finish()
+        return len(connections)
+
     def __enter__(self) -> LoopbackRelay:
         return self.start()
 
@@ -314,12 +336,13 @@ class LoopbackRelay:
 
     def _may(self, pubkey: str | None) -> bool:
         with self._lock:
-            return pubkey is not None and (not self.membership_required
-                                           or pubkey in self.members)
+            return ((pubkey is not None or not self.auth_required)
+                    and (not self.membership_required or pubkey in self.members))
 
     # ---------------------------------------------------------------------- admin
-    def create_invite(self, *, max_uses: int = 1) -> str:
-        code = secrets.token_urlsafe(32)
+    def create_invite(self, *, max_uses: int = 1, code: str | None = None) -> str:
+        """A fresh invite code, or `code` as minted elsewhere (an admin CLI's store)."""
+        code = code or secrets.token_urlsafe(32)
         with self._lock:
             self._invites[code] = max_uses
         return code
@@ -353,14 +376,15 @@ class LoopbackRelay:
     def _connection(self, sock) -> None:
         connection = None
         try:
-            request = ws.accept(sock, max_message_bytes=MAX_MESSAGE_LENGTH)
+            request = ws.accept(sock, max_message_bytes=self.max_message_length)
             if request.ws is None:
                 self._http(sock, request)
                 return
             connection = _Connection(request.ws)
             with self._lock:
                 self._connections.add(connection)
-            connection.send(["AUTH", connection.challenge])
+            if self.auth_required:
+                connection.send(["AUTH", connection.challenge])
             while True:
                 self._handle(connection, request.ws.recv_text(None))
         except ws.WebSocketError as exc:    # how every connection ends; kept for tests
@@ -379,11 +403,12 @@ class LoopbackRelay:
                 and NIP11_ACCEPT in request.headers.get("accept", "")):
             _respond(sock, 200, dumps({
                 "name": "nostr-mailbox loopback relay", "self": self.pubkey,
-                "supported_nips": [1, 11, 29, 42, 43, 59, 70],
-                "limitation": {"auth_required": True,
+                "software": SOFTWARE, "version": "0",
+                "supported_nips": list(self.supported_nips),
+                "limitation": {"auth_required": self.auth_required,
                                "membership_required": self.membership_required,
                                "max_limit": self.page_cap or MAX_LIMIT,
-                               "max_message_length": MAX_MESSAGE_LENGTH},
+                               "max_message_length": self.max_message_length},
             }).encode(), content_type=NIP11_ACCEPT)
         elif not self.blossom.handle(sock, request):
             _respond(sock, 404, reason="not served here")
@@ -394,6 +419,7 @@ class LoopbackRelay:
         except json.JSONDecodeError as exc:
             connection.send(["NOTICE", f"invalid: not JSON ({exc})"])
             return
+        self.heard.append(str(message[0]) if isinstance(message, list) and message else "?")
         if not isinstance(message, list) or not message:
             connection.send(["NOTICE", "invalid: not a client message"])
         elif message[0] == "AUTH" and len(message) == 2:
@@ -610,7 +636,7 @@ class LoopbackRelay:
         return ""
 
     def _req(self, connection: _Connection, sub_id: str, filters: list) -> None:
-        if connection.pubkey is None:
+        if connection.pubkey is None and self.auth_required:
             connection.send(["CLOSED", sub_id, "auth-required: authenticate before reading"])
             return
         if not all(isinstance(flt, dict) for flt in filters):

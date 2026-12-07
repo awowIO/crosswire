@@ -26,6 +26,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from . import transport
 from .event import NostrError
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -282,6 +283,15 @@ class WebSocket:
         with contextlib.suppress(OSError):
             self._sock.close()
 
+    def interrupt(self) -> None:
+        """End, from another thread, a read on this connection, at once: it sees the
+        connection closed. Only the socket is shut down; the descriptor stays open for
+        the owner's `close`. Closing it here would race the reading thread: a read that
+        had not yet begun would wait on a closed descriptor, which poll() ignores, for
+        its whole timeout."""
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+
     def abort(self) -> None:
         """Drop the TCP connection with no close handshake."""
         self.closed = True
@@ -297,7 +307,7 @@ def _tokens(value: str) -> set[str]:
 
 
 def connect(url: str, *, timeout_s: float, allow_cleartext: bool = False,
-            max_message_bytes: int | None = None) -> WebSocket:
+            max_message_bytes: int | None = None, vpn_only: bool = False) -> WebSocket:
     """Dial `url` and complete the opening handshake within `timeout_s`."""
     try:
         parts = urlsplit(url)
@@ -314,7 +324,8 @@ def connect(url: str, *, timeout_s: float, allow_cleartext: bool = False,
     port = port or (443 if secure else 80)
     deadline = time.monotonic() + timeout_s
     try:
-        sock = socket.create_connection((parts.hostname, port), timeout=timeout_s)
+        sock = transport.dial((parts.hostname, port), timeout_s, vpn_only=vpn_only,
+                              loopback_only=not secure and not allow_cleartext)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if secure:
             sock = ssl.create_default_context().wrap_socket(

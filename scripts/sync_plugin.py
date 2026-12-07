@@ -12,6 +12,7 @@ plugin.json is the single source of truth. Generated:
   .claude-plugin/marketplace.json   Claude Code marketplace (this repo is a one-plugin marketplace)
   .codex-plugin/plugin.json         Codex plugin manifest (adds the `interface` block)
   .agents/plugins/marketplace.json  Codex marketplace
+  hooks/hooks.json                  Claude Code and Codex hooks (HOOKS), which plugin.json names
   .agents/skills/<skill>            relative symlinks to skills/<skill>: repo-root skill discovery
 Antigravity (and Gemini CLI) load the package from ~/.gemini/config/plugins/<name>.
 Every --install links the CLI into ~/.local/bin under both of its names, `nostr-mailbox`
@@ -42,6 +43,7 @@ PAYLOAD = (
     ".claude-plugin",
     ".codex-plugin",
     ".agents/plugins",
+    "hooks",
     "skills",
     "README.md",
     "docs",
@@ -57,6 +59,29 @@ LAUNCHER = "skills/nostr-mailbox/scripts/nostr_mailbox.py"
 COMMANDS = ("nostr-mailbox", "crosswire")
 SKILL_BODY_LIMIT = 24_000  # Gemini/Antigravity truncate SKILL.md bodies above this many bytes
 MARKET = "org.nostr-mailbox.marketplace"
+HOOKS_FILE = "hooks/hooks.json"
+
+
+def hook_command(*flags: str) -> str:
+    """One hook: `crosswire spool`, which reads the local spool that `crosswire mcp` (or
+    `crosswire listen`) keeps, and never the relay. With nothing due it prints nothing.
+    With something due it prints a count badge on stdout (no peer text, no id, no call
+    to make) and the hook exits 0 all the same: a peer's message never holds a session
+    or keeps an unattended one working, and the session is never told to fetch it. No
+    `crosswire` on PATH exits 0. A spool it cannot read, or a `crosswire` too old to
+    have `spool`, exits 1, a non-blocking error the user is shown: never 2, which would
+    hold the session."""
+    spool = shlex.join(["crosswire", "spool", "--format", "hook", *flags, "--mark-seen"])
+    return f"command -v crosswire >/dev/null 2>&1 || exit 0; {spool} || exit 1; exit 0"
+
+
+# Stop counts what asks for action at the end of a turn; after a tool call only a
+# blocker (an operator's: a peer's is capped at action) is counted.
+HOOKS = {"hooks": {
+    "Stop": [{"hooks": [{"type": "command", "command": hook_command()}]}],
+    "PostToolUse": [{"hooks": [{"type": "command",
+                                "command": hook_command("--urgency", "blocker")}]}],
+}}
 
 
 def canonical() -> dict:
@@ -66,10 +91,12 @@ def canonical() -> dict:
 def render(meta: dict) -> dict[str, dict]:
     base = {
         k: meta[k]
-        for k in ("name", "version", "description", "author", "license", "keywords", "skills")
+        for k in ("name", "version", "description", "author", "license", "keywords", "skills",
+                  "hooks")
     }
     market = meta["extensions"][MARKET]
     return {
+        HOOKS_FILE: HOOKS,
         ".claude-plugin/plugin.json": base,
         ".codex-plugin/plugin.json": {
             **base,
@@ -125,6 +152,8 @@ def validate(meta: dict) -> list[str]:
         problems.append("nostr_mailbox.__version__ differs from plugin.json version")
     if f'version = "{meta["version"]}"' not in (ROOT / "pyproject.toml").read_text():
         problems.append("pyproject.toml version differs from plugin.json version")
+    if meta.get("hooks") != f"./{HOOKS_FILE}":
+        problems.append(f'plugin.json must name its hooks: "hooks": "./{HOOKS_FILE}"')
     for skill in sorted((ROOT / "skills").glob("*/SKILL.md")):
         text = skill.read_text()
         if (

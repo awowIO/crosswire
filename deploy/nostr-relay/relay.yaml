@@ -7,6 +7,12 @@
 # (ncli 0.8.0-rc.54+719e4a3, nmilat v0.5.0-rc.54): `ncli relay --config relay.yaml
 # --check` accepts this file, and tests/test_nostr_ncli.py boots the real binary on it
 # and drives enrollment, the mailbox and private blobs through it.
+#
+# The gates, membership, groups and access rules here are the ones awowIO/
+# nostr-relay-deploy renders (templates/shared/relay.yaml); tests/test_relay_init.py
+# holds the two together when that checkout sits beside this one. `crosswire relay
+# init` writes this same file (a copy ships inside the package, held identical by the
+# same test).
 port: 5500
 store: ./data/db/relay.db
 logdir: ./data/logs
@@ -30,10 +36,22 @@ membership:
   # it is asked for. `nostr-mailbox relay invite` always asks for exactly one use
   # and refuses to hand out an invite the relay reports otherwise.
   inviteMaxUses: 1
-  memberClaims: false
+  # Self-service invites: an enrolled member (not only the operator) mints a code over
+  # the WebSocket with REQ {"kinds": [28935], "limit": 1}, with no kubectl and no
+  # compose exec. A member's code takes the two defaults above (one use, seven days)
+  # and no roles. ncli keeps no count of codes per member; the cap is that every code
+  # is single-use and that minting spends the member's read budget (limits.reads), and
+  # revoking the member who handed one out does not revoke the code (`ncli relay
+  # invites list` / `revoke` do).
+  memberClaims: true
   publishAddRemoveEvents: false
 
+# NIP-29 topic groups that members run themselves. A new group (kind 9007) is private
+# and closed, its creator its admin.
 groups:
+  create: [members]           # only enrolled members (and the operator) create groups
+  pendingJoins: true          # a codeless join (kind 9021) waits for the group's admins
+  moderationLog: true         # members read the group's accepted moderation events
   roles:
     admin: [9000, 9001, 9002, 9005, 9008, 9009, 9010]
 
@@ -57,6 +75,11 @@ limits:
     # wave peak for this tier is 100 events/s (500 seats, one event each per 5 s),
     # 18% of that ceiling. The limit caps a single key; it is not sized to hold the
     # whole fleet back.
+    perPubkey: {events: 60, per: 1m, burst: 60}
+  reads:
+    # Per key, the same budget for REQs. A member mints an invite with a REQ (kind
+    # 28935, above), so this is also what caps one member's minting: 60 codes a minute
+    # at most, shared with that key's reads.
     perPubkey: {events: 60, per: 1m, burst: 60}
 
 # Blossom on the relay's own origin: blobs for reproducer fixtures, patches, wave

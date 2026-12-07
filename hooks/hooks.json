@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v crosswire >/dev/null 2>&1 || exit 0; crosswire spool --format hook --mark-seen || exit 1; exit 0"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v crosswire >/dev/null 2>&1 || exit 0; crosswire spool --format hook --urgency blocker --mark-seen || exit 1; exit 0"
+          }
+        ]
+      }
+    ]
+  }
+}

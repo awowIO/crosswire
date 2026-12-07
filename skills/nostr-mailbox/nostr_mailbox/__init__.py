@@ -25,6 +25,8 @@ libsecp256k1 for constant-time signing.
     blossom    content-addressed blobs with digest verification
     bridge     the two places a signed event leaves the relay as a file a harness reads:
                a four-field handoff file and an adopted entry in an OPERATOR.md
+    spool      `listen` keeps a seat's relevant headers in a local file; `spool` reads
+               it back, with no relay, for the harness hooks
     loopback   an in-process relay and blob server for offline witnesses
     cli        `nostr-mailbox …` and the nostr-mailbox skill script
 

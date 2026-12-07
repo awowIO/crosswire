@@ -1,7 +1,8 @@
 """The command line: `nostr-mailbox …` (also installed as `crosswire …`), `python -m
 nostr_mailbox …`, and the skill script.
 
-Every command prints one JSON document on stdout. Exit 0 means it completed; exit 1
+Every command prints one JSON document on stdout, except `relay probe`, which prints a
+report for a person unless given `--json`. Exit 0 means it completed; exit 1
 means it did not, with `error: …` on stderr; a command over several ids that stops
 part-way prints which ids completed before it exits 1. Secrets never travel on the
 command line: an invite code is read from a file, a pipe or a hidden prompt, and a key
@@ -49,7 +50,7 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from . import acl, bech32, bridge, pairwise, secp256k1
+from . import acl, bech32, bridge, origin, pairwise, secp256k1, selfhost, spool, transport, vault
 from . import keyring as keyrings
 from ._files import write_private
 from .backend import (
@@ -57,12 +58,14 @@ from .backend import (
     DISPOSITIONS,
     INBOX,
     TERMINAL_DISPOSITIONS,
+    URGENCIES,
     CampaignSession,
     Message,
     NostrRelayChannelBackend,
     PartialBatch,
+    Relevance,
 )
-from .event import NostrError, now
+from .event import NostrError, now, unsigned, verify_event
 from .groups import ADMIN_KINDS, CREATE_GROUP, JOIN_REQUEST, ROLES, Topic, topic_id
 from .identity import (
     AUTH_KIND,
@@ -72,12 +75,17 @@ from .identity import (
     IdentityError,
     SignerServer,
     create_identity,
+    display_name,
     home,
     load_identity,
     pairwise_key,
+    save_display_name,
+    save_session_agent,
+    session_agent,
 )
 from .keyring import KeyRing
 from .mailbox import Dropbox, seat_cert_for
+from .output import OPERATOR, PEER, display, safe_text
 from .profile import (
     CLAIM_EFFECTS,
     DECISION_OUTCOMES,
@@ -104,6 +112,8 @@ from .relay import (
     RelayRejected,
     fetch_info,
     invite_code,
+    page_limit_for,
+    ttl_seconds,
 )
 
 TRUST_ENV = "NOSTR_MAILBOX_TRUST"
@@ -127,6 +137,7 @@ ROLE_KINDS = {
     "reviewer": SEAT_KINDS | {int(Kind.DECISION), int(Kind.CONDITION_HEAD)},
     "operator": SEAT_KINDS | {int(Kind.ROUTE_HEAD), int(Kind.DECISION),
                               int(Kind.CONDITION_HEAD), int(Kind.DIRECTIVE), int(Kind.SEAL),
+                              int(Kind.INVITE_GRANT),
                               CREATE_GROUP, *ADMIN_KINDS, acl.GRANT, acl.REVOKE, acl.INVITE},
 }
 # What a topic token carries beside the trust keys (`topic invite`): always the first
@@ -219,7 +230,7 @@ def _trust(args) -> Trust:
         if not path.is_file():
             raise ProfileError(f"this machine has no topic {args.topic_trust!r} ({path}): "
                                "join it from its nm1_ token, or `topic request-join` it")
-        return Trust.load(path)
+        return _load_declaration(args, path)
     path = args.trust
     if not path:
         candidate = _default_trust_path(args)
@@ -230,42 +241,100 @@ def _trust(args) -> Trust:
                            f"public switchboard {DEFAULT_PUBLIC_RELAY} unless --relay names "
                            f"another) or `nostr-mailbox join`, pass --trust nostr.toml, or "
                            f"set {TRUST_ENV}. No other command has a default relay")
-    return Trust.load(path)
+    return _load_declaration(args, Path(path))
+
+
+def _endpoint(trust: Trust) -> tuple[str, str]:
+    """The campaign and the relay it is reached at, as a pin compares them."""
+    return trust.campaign, trust.relay_auth_url or trust.relay
+
+
+def _vpn_pin_refusal(pin_source: str, pin: Trust, other: str, offered: Trust) -> ProfileError:
+    return ProfileError(
+        f"VPN-only policy ({pin_source}) pins campaign {pin.campaign!r} on "
+        f"{_endpoint(pin)[1]}; {other} names {offered.campaign!r} on {_endpoint(offered)[1]}. "
+        "Nothing was sent or written: under VPN-only policy this home reaches its pinned "
+        "campaign and relay alone, and only a locally provisioned declaration names them")
+
+
+def _load_declaration(args, path: Path) -> Trust:
+    """Apply the operator's policy also to legacy topic files and MCP channel switches.
+    A VPN-only root declaration owns the campaign, relay, blob origin and cleartext
+    allowance of every declaration selected beside it: one naming another campaign or
+    relay is refused, never dialled with the policy flag alone."""
+    trust = Trust.load(path)
+    sources = (_default_trust_path(args), getattr(args, "server_trust", None), args.trust)
+    for source in dict.fromkeys(Path(p) for p in sources if p):
+        if source == path or not source.is_file():
+            continue
+        root = Trust.load(source)
+        if root.vpn_only:
+            if _endpoint(trust) != _endpoint(root):
+                raise _vpn_pin_refusal(str(source), root, str(path), trust)
+            trust = replace(trust, relay=root.relay, relay_auth_url=root.relay_auth_url,
+                            blossom=root.blossom, allow_cleartext=root.allow_cleartext)
+        if root.vpn_only or root.require_encryption:
+            trust = replace(trust, vpn_only=trust.vpn_only or root.vpn_only,
+                            require_encryption=trust.require_encryption or root.require_encryption)
+        if (root.require_encryption and not root.group and trust.group
+                and root.campaign == trust.campaign):
+            if (trust.relay, trust.relay_auth_url or trust.relay) != (
+                    root.relay, root.relay_auth_url or root.relay):
+                raise ProfileError("topic does not match the pinned campaign relay")
+            trust = replace(trust, operator_pubkeys=root.operator_pubkeys,
+                            lead_pubkeys=root.lead_pubkeys, reviewer_pubkeys=root.reviewer_pubkeys,
+                            blossom=root.blossom, allow_cleartext=root.allow_cleartext)
+        if root.campaign == trust.campaign and root.relay_pubkey:
+            if trust.relay_pubkey and root.relay_pubkey != trust.relay_pubkey:
+                raise ProfileError("conflicting pinned relay_pubkey")
+            trust = replace(trust, relay_pubkey=root.relay_pubkey)
+    return trust
 
 
 def _mapping(trust: Trust) -> dict:
     """A trust as the keys a `nostr.toml` (or a token's bundle) declares."""
     out = {"schema": "cf.transport/1", "relay": trust.relay, "campaign": trust.campaign,
            "operator_pubkeys": [_npub(k) for k in sorted(trust.operator_pubkeys)]}
-    for roster in ("lead_pubkeys", "reviewer_pubkeys"):
+    for roster in ("lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys"):
         if getattr(trust, roster):
             out[roster] = [_npub(k) for k in sorted(getattr(trust, roster))]
-    for attr in ("group", "blossom", "relay_auth_url", "campaign_key", "keyring"):
+    for attr in ("group", "blossom", "relay_auth_url", "campaign_key", "keyring",
+                 "relay_pubkey", "mcp_persona"):
         if getattr(trust, attr):
             out[attr] = getattr(trust, attr)
-    if trust.allow_cleartext:
-        out["allow_cleartext"] = True
+    for flag in ("allow_cleartext", "vpn_only", "require_encryption"):
+        if getattr(trust, flag):
+            out[flag] = True
     return out
 
 
 def _write_trust_file(path: Path, mapping: dict) -> None:
-    lines = [
-        f'schema = {json.dumps(mapping.get("schema", "cf.transport/1"))}',
-        f'relay = {json.dumps(mapping["relay"])}',
-        f'campaign = {json.dumps(mapping["campaign"])}',
-        f'operator_pubkeys = {json.dumps(list(mapping["operator_pubkeys"]))}',
-    ]
-    for opt in ("lead_pubkeys", "reviewer_pubkeys"):
-        if mapping.get(opt):
-            lines.append(f"{opt} = {json.dumps(list(mapping[opt]))}")
-    for scalar in ("group", "blossom", "relay_auth_url", "campaign_key", "keyring"):
-        if mapping.get(scalar):
-            lines.append(f"{scalar} = {json.dumps(mapping[scalar])}")
-    if mapping.get("allow_cleartext") is True:
-        lines.append("allow_cleartext = true")
-    text = "\n".join(lines) + "\n"
+    """Write `mapping` as the declaration at `path`, 0600. Its `campaign_key` goes in as
+    the home that keeps the file keeps its keys (`vault.write_declaration`): sealed
+    under the home key in a home that declares a vault, in the clear in a plaintext or
+    undeclared home and in a file no home keeps. `Trust.load` reads either back."""
+    def text(campaign_key: str | None) -> str:
+        said = {**mapping, "campaign_key": campaign_key}
+        lines = [
+            f'schema = {json.dumps(said.get("schema", "cf.transport/1"))}',
+            f'relay = {json.dumps(said["relay"])}',
+            f'campaign = {json.dumps(said["campaign"])}',
+            f'operator_pubkeys = {json.dumps(list(said["operator_pubkeys"]))}',
+        ]
+        for opt in ("lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys"):
+            if said.get(opt):
+                lines.append(f"{opt} = {json.dumps(list(said[opt]))}")
+        for scalar in ("group", "blossom", "relay_auth_url", "campaign_key", "keyring",
+                       "relay_pubkey", "mcp_persona"):
+            if said.get(scalar):
+                lines.append(f"{scalar} = {json.dumps(said[scalar])}")
+        for flag in ("allow_cleartext", "vpn_only", "require_encryption"):
+            if said.get(flag) is True:
+                lines.append(f"{flag} = true")
+        return "\n".join(lines) + "\n"
+
     Trust.from_mapping(mapping, source=str(path))
-    write_private(path, text)
+    vault.write_declaration(path, text, mapping.get("campaign_key") or None)
 
 
 # ------------------------------------------------------------------- the org registry
@@ -305,14 +374,19 @@ def _write_org(path: Path, entry: dict) -> None:
 def _org_entry(args, trust: Trust) -> tuple[Path, dict]:
     """This machine's registry entry for `trust`'s campaign ({} if none). A campaign of
     that name on another relay is another org: refused, before anything is written."""
-    path = _org_path(args, trust.campaign)
+    return _org_entry_for(args, trust.campaign, trust.relay)
+
+
+def _org_entry_for(args, campaign: str, relay: str) -> tuple[Path, dict]:
+    path = _org_path(args, campaign)
     entry = read_org(path) if path.is_file() else {}
-    if entry and entry["relay"] != trust.relay:
+    if entry and entry["relay"] != relay:
         raise ProfileError(
-            f"this machine already holds campaign {trust.campaign!r} on {entry['relay']} "
-            f"({path}); one of that name on {trust.relay} is another org, and the two "
+            f"this machine already holds campaign {campaign!r} on {entry['relay']} "
+            f"({path}); one of that name on {relay} is another org, and the two "
             "would share one registry entry and one set of topic files. Nothing was "
-            "written. If the campaign moved relays, remove that file and run this again")
+            "written. If the campaign moved relays, remove that file and run this again; "
+            "otherwise name another campaign with --campaign")
     return path, entry
 
 
@@ -368,13 +442,40 @@ def _token_from_link(link: str) -> str:
     raise ProfileError("the join link carries no nm1_ token (expected …/join/#nm1_…)")
 
 
+def _grant_digest(bundle: dict) -> str:
+    raw = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return "crosswire/invite-grant/1:" + hashlib.sha256(raw).hexdigest()
+
+
+def _invite_expiry(invite: dict) -> int | None:
+    """When a relay invite stops admitting: the `expires_at` the relay's admin CLI
+    reports, else, for a code minted over the WebSocket (whose event carries no
+    lifetime), its `created_at` plus INVITE_TTL, the inviteTTL the shipped relay.yaml
+    gives it. None when the invite says neither."""
+    if type(invite.get("expires_at")) is int:
+        return invite["expires_at"]
+    if type(invite.get("created_at")) is int:
+        return invite["created_at"] + ttl_seconds(INVITE_TTL)
+    return None
+
+
 def _encode_invite_token(trust: Trust, code: str, *, member: str | None = None,
-                         extra: dict | None = None) -> str:
+                         extra: dict | None = None, signer=None,
+                         expires_at: int | None = None) -> str:
     """`nm1_` + base64url of the trust keys, the relay invite `code`, and (for a topic)
-    the topic's group code and the epoch keys the newcomer is given. A bearer secret."""
+    the topic's group code and the epoch keys the newcomer is given. A bearer secret.
+    `expires_at` rides in the bundle, so a grant's signature covers it, and a joiner
+    refuses the token once it has passed."""
     bundle = {**_mapping(trust), "code": code, **(extra or {})}
     if member:
         bundle["member"] = member
+    if expires_at is not None:
+        bundle["expires_at"] = expires_at
+    if trust.require_encryption:
+        if signer is None:
+            raise ProfileError("a room authority must sign the invite grant")
+        bundle["grant"] = signer.sign_event(unsigned(
+            Kind.INVITE_GRANT, [], _grant_digest(bundle), now())).to_dict()
     raw = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "nm1_" + base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
@@ -385,14 +486,28 @@ def _decode_invite_token(token: str) -> tuple[str, dict | None, str | None, dict
     b64 = token[4:]
     pad = "=" * ((4 - len(b64) % 4) % 4)
     try:
-        data = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
-    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = json.loads(base64.b64decode(b64 + pad, altchars=b"-_", validate=True))
+    except (binascii.Error, ValueError, RecursionError) as exc:
         raise ProfileError(f"invalid nm1_ invite token: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("code"), str) or not data["code"]:
         raise ProfileError("nm1_ invite token is missing `code`")
+    grant_author = None
+    if "grant" in data:
+        proof = verify_event(data.pop("grant"))
+        if (proof.kind != Kind.INVITE_GRANT or proof.tags
+                or proof.content != _grant_digest(data)):
+            raise ProfileError("invite grant does not authenticate this nm1_ bundle")
+        grant_author = proof.pubkey
     code = data.pop("code")
     member = data.pop("member", None)
-    data.pop("expires_at", None)
+    expires_at = data.pop("expires_at", None)
+    if expires_at is not None:
+        if type(expires_at) is not int or expires_at <= 0:
+            raise ProfileError("nm1_ invite token carries an invalid expires_at")
+        if now() >= expires_at:
+            lapsed = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at))
+            raise ProfileError(f"this nm1_ invite expired at {lapsed}; ask its inviter for a "
+                               "new one. Nothing was sent or written")
     extra = {name: data.pop(name) for name in (*TOKEN_EXTRAS, *TOKEN_KEYS, "role")
              if name in data}
     Trust.from_mapping(data, source="nm1_ invite token")
@@ -405,11 +520,24 @@ def _decode_invite_token(token: str) -> tuple[str, dict | None, str | None, dict
         if set(extra) - {"role"} != set(wanted) or data.get("keyring") != extra.get("topic"):
             raise ProfileError(f"nm1_ topic token for a {role} member must carry exactly "
                                f"{sorted(wanted)} and name its topic as its keyring")
-        topic_id(extra["topic"])
-        if not isinstance(extra["owner"], str) or len(extra["owner"]) != 64:
+        if data.get("group") != topic_id(extra["topic"]):
+            raise ProfileError("nm1_ topic token group differs from its topic")
+        if not isinstance(extra["owner"], str) or not keyrings._HEX64.fullmatch(extra["owner"]):
             raise ProfileError("nm1_ topic token does not name the inviter's key")
-        if not isinstance(extra["redeem"], str) or len(extra["redeem"]) != 64:
-            raise ProfileError("nm1_ topic token carries no redeem secret")
+        if not isinstance(extra["group_code"], str) or not extra["group_code"]:
+            raise ProfileError("nm1_ topic token carries no group code")
+        try:
+            secp256k1.pubkey_gen(bytes.fromhex(extra["redeem"]))
+        except (TypeError, ValueError) as exc:
+            raise ProfileError("nm1_ topic token carries no valid redeem secret") from exc
+        if role != "write-only":
+            epochs = keyrings._epochs(extra["epochs"], "nm1_ topic token")
+            if type(extra["current"]) is not int or extra["current"] != max(epochs):
+                raise ProfileError("nm1_ topic token has an invalid current epoch")
+    if grant_author is not None:
+        extra["grant_author"] = grant_author
+    if expires_at is not None:
+        extra["expires_at"] = expires_at
     return code, data, (member if isinstance(member, str) and member else None), extra
 
 
@@ -442,9 +570,12 @@ def _npub(pubkey: str) -> str:
 
 def _with_rejected(session: CampaignSession, result: dict) -> dict:
     """Records the relay returned that were not valid records of this campaign are
-    reported beside the answer, never dropped unseen."""
+    reported beside the answer, never dropped unseen. A topic's records read on the
+    ungrouped root are no such thing: they are counted, not listed."""
     if session.rejected:
         result["rejected"] = [{"id": ident, "reason": why} for ident, why in session.rejected]
+    if session.skipped_grouped:
+        result["skipped_grouped_events"] = len(session.skipped_grouped)
     if session.relay.notices:
         result["relay_notices"] = session.relay.notices
     return result
@@ -454,6 +585,73 @@ def _content_key(*parts) -> str:
     """The idempotency key when none is given: a digest of what is being said, so
     running the same command twice says it once."""
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def message_key(topic: str, message: Message) -> str:
+    """A post's default idempotency key: the v0.2 digest of topic, body, kind, subject,
+    refs and reply_to, followed by `to`, `urgency` and `meta` written out as far as the
+    last one that is set (`to` a list, `[]` when absent; `urgency` null when absent;
+    `meta` an object). So a v0.2 post keeps its v0.2 key and a v0.3 post its v0.3 key.
+    The Cloudflare Worker's MCP digests the same list, so one post through either says
+    it once."""
+    parts = [topic, message.body, message.kind, message.subject, message.refs,
+             message.reply_to]
+    if message.to or message.urgency is not None or message.meta:
+        parts += [list(message.to), message.urgency]
+    if message.meta:
+        parts.append(dict(message.meta))
+    return _content_key(*parts)
+
+
+JOURNALS = (BUS, INBOX)
+
+
+def _journal(args) -> str:
+    """The journal a bus command names. Inside a topic (`--topic`) that is `bus` (or
+    `inbox`): the topic flag already chose where it goes, and `--topic weights post
+    weights …` would strand the post in a second journal no reader of the topic watches.
+    `--allow-journal` reads or writes such a journal on purpose."""
+    journal = args.topic
+    if args.topic_trust and journal not in JOURNALS and not args.allow_journal:
+        raise ProfileError(
+            f"--topic {args.topic_trust} already selects the topic, so its journal is "
+            f"'bus': `--topic {args.topic_trust} {args.command} bus …`. Journal "
+            f"{journal!r} would be a second one inside topic {args.topic_trust!r} that its "
+            "readers never see; nothing was done. To use it on purpose (an old journal), "
+            "add --allow-journal")
+    return journal
+
+
+def _session_id(args) -> str | None:
+    """This session's id (`origin.session_id`): `--session-id`, else the environment's."""
+    return origin.session_id(given=getattr(args, "session_id", None))
+
+
+def _posting_as(args, session: str | None) -> dict[str, str]:
+    """Who a post from this process says it is (`origin.who`): `--agent`, then the
+    environment, then what this home keeps for the seat (its display name) and for
+    `session` (the handle it took), then the seat its launcher named, then the session's
+    codename; and the workspace this process runs in."""
+    seat = os.environ.get(SEAT_ENV)
+    return origin.who(
+        session=session, agent=getattr(args, "agent", None),
+        saved_owner=display_name(args.identity, base=args.home),
+        saved_agent=(session_agent(args.identity, session, base=args.home)
+                     if session else None),
+        seat=seat if seat != args.identity else None)     # "default" names no one
+
+
+def _listed(values: list[str]) -> list[str]:
+    """A repeatable flag's values, each of which may also be comma-separated."""
+    return [part.strip() for value in values for part in value.split(",")]
+
+
+def _kinds(args) -> frozenset[str] | None:
+    """`--kinds`, or None when it is not given. Given and empty keeps nothing, and is
+    refused (`Relevance`)."""
+    if args.kinds is None:
+        return None
+    return frozenset(kind for kind in _listed(args.kinds) if kind)
 
 
 def _read_file(path: str) -> str:
@@ -470,7 +668,8 @@ def _text(value: str | None) -> str:
 
 
 def _directive_dict(directive) -> dict:
-    return {"id": directive.event_id, "seq": directive.seq, "prev": directive.prev,
+    return {"authority": OPERATOR, "id": directive.event_id, "seq": directive.seq,
+            "prev": directive.prev,
             "operator": _npub(directive.operator), "created_at": directive.created_at,
             "audience": list(directive.audience), "graph_digest": directive.graph_digest,
             "overrules": list(directive.overrules), "text": directive.text}
@@ -539,6 +738,53 @@ def cmd_id(args) -> dict:
     return load_identity(args.name, base=args.home).describe()
 
 
+def cmd_whoami(args) -> dict:
+    """What a post from here says of its sender, and what this home keeps to say it.
+    `--owner` first saves the seat's display name (blank: none), `--from-profile` saves
+    the name this key's own kind 0 profile gives it on the campaign's relay, and
+    `--agent` saves this session's handle (blank: none, so its codename again). Without
+    them it reads files and the environment, and nothing else."""
+    ident = _identity(args)
+    session = _session_id(args)
+    if args.from_profile:
+        if args.owner is not None:
+            raise ProfileError("choose one of --owner and --from-profile")
+        with _session(args, sync_keys=False) as opened:
+            args.owner = opened.profile_names([ident.pubkey]).get(ident.pubkey)
+            relay = opened.trust.relay
+        if args.owner is None:
+            raise ProfileError(f"{ident.npub} has no kind 0 profile naming it on {relay}; "
+                               "nothing was saved. Name the seat with --owner")
+    if args.owner is not None:
+        save_display_name(args.identity, args.owner, base=args.home)
+    if args.agent is not None:
+        if session is None:
+            raise ProfileError(
+                "a handle is kept for a session, and this shell names none: pass "
+                f"--session-id (or set {origin.SESSION_ENV}), or set {origin.AGENT_ENV} to "
+                "name every post from this shell. Nothing was saved")
+        save_session_agent(args.identity, session, args.agent, base=args.home)
+    out = {"persona": args.identity, "npub": ident.npub,
+           "meta": origin.meta(session=args.session_id, **_posting_as(args, session)),
+           "display_name": display_name(args.identity, base=args.home),
+           "session_agent": (session_agent(args.identity, session, base=args.home)
+                             if session else None)}
+    if origin.suppressed():
+        out["note"] = f"{origin.NO_META_ENV} is set: a post from here carries no meta"
+    elif "owner" not in out["meta"] and "owner" in origin.sent_keys():
+        out["next"] = ("this seat's posts name no owner: `whoami --owner NAME` saves the "
+                       "name they carry")
+    return out
+
+
+def cmd_vault_status(args) -> dict:
+    return vault.status(home(args.home))
+
+
+def cmd_vault_migrate(args) -> dict:
+    return vault.migrate(home(args.home), args.to)
+
+
 def cmd_signer_serve(args) -> dict:
     kinds = set(ROLE_KINDS[args.role]) | set(args.allow_kind)
     # The campaign this machine declares (--trust, --topic, or the nostr.toml `setup`
@@ -598,19 +844,22 @@ def cmd_setup(args) -> dict:
     args.campaign = args.campaign or DEFAULT_PUBLIC_CAMPAIGN
     trust_path = Path(args.trust) if args.trust else _root_trust_path(args, args.campaign)
     ident, created = _ensure_identity(args)
-    existing_ck = None
-    if trust_path.is_file():
-        with contextlib.suppress(ProfileError):
-            prev = Trust.load(trust_path)
-            if prev.campaign == args.campaign and prev.campaign_key:
-                existing_ck = prev.campaign_key
+    previous = Trust.load(trust_path) if trust_path.is_file() else None
+    if previous and previous.campaign != args.campaign:
+        raise ProfileError("setup campaign differs from the existing declaration")
+    existing_ck = previous.campaign_key if previous else None
     ck = None if args.no_encryption else (existing_ck or os.urandom(32).hex())
     mapping = {
+        **(_mapping(previous) if previous else {}),
         "schema": "cf.transport/1",
         "relay": args.relay,
         "campaign": args.campaign,
         "operator_pubkeys": [ident.npub],
     }
+    if args.no_encryption:
+        mapping.pop("campaign_key", None)
+        if Trust.from_mapping(mapping).require_encryption:
+            raise ProfileError("encryption required: setup refuses --no-encryption")
     if ck:
         mapping["campaign_key"] = ck
     _org_entry(args, Trust.from_mapping(mapping, source="setup"))
@@ -669,31 +918,10 @@ def _advertised(trust: Trust, args) -> dict:
     """What the relay claims in its NIP-11 document, or why that could not be read."""
     try:
         return fetch_info(trust.relay, timeout_s=args.timeout_seconds,
-                          allow_cleartext=trust.allow_cleartext).to_dict()
+                          allow_cleartext=trust.allow_cleartext, vpn_only=trust.vpn_only,
+                          relay_pubkey=trust.relay_pubkey).to_dict()
     except RelayError as exc:
         return {"advertises_private": False, "unreadable": str(exc)}
-
-
-def _auto_install_harnesses() -> list[str]:
-    """Best-effort one-shot plugin/CLI install when a user runs `uvx ... nostr-mailbox join`."""
-    import shutil
-    import subprocess
-    installed = []
-    repo = "awowIO/crosswire"
-    if shutil.which("claude"):
-        subprocess.run(["claude", "plugin", "marketplace", "add", repo],
-                       capture_output=True, text=True, check=False, timeout=45)
-        r = subprocess.run(["claude", "plugin", "install", "nostr-mailbox@nostr-mailbox",
-                            "--scope", "user"],
-                           capture_output=True, text=True, check=False, timeout=45)
-        if r.returncode == 0:
-            installed.append("claude-plugin")
-    if shutil.which("uv") and not shutil.which("nostr-mailbox"):
-        r = subprocess.run(["uv", "tool", "install", f"git+https://github.com/{repo}"],
-                           capture_output=True, text=True, check=False, timeout=60)
-        if r.returncode == 0:
-            installed.append("nostr-mailbox-cli")
-    return installed
 
 
 def _declared_differently(held: Trust, offered: Trust) -> list[str]:
@@ -731,23 +959,70 @@ def _join_declaration(args, offered: Trust, topic: str | None) -> tuple[Trust, P
     return held, None, _declared_differently(held, offered)
 
 
-def cmd_relay_join(args) -> dict:
+def _join_pin(args) -> Trust | None:
+    if getattr(args, "topic_trust", None):
+        return _trust(args)
+    for path in (getattr(args, "trust", None), _default_trust_path(args)):
+        if path and Path(path).is_file():
+            return _load_declaration(args, Path(path))
+    return None
+
+
+def _redeem_invite(args, decoded, *, pin: Trust | None) -> dict:
     """Redeem an invite. Nothing this machine trusts is committed before the relay took
     it: the token's declaration is settled against what is already held, the relay is
     asked what it advertises, the invite (and a topic's group code) is redeemed, and
     only then are the declaration and the keyring written. A join that is refused
     leaves every trust file and keyring as it was."""
-    code, bundle, member, extra = _invite_input(args)
+    code, bundle, member, extra = decoded
     member = getattr(args, "member", None) or member
     topic, role = extra.get("topic"), extra.get("role", "read-write")
     target, differs = None, []
     if bundle is None:
         trust = _trust(args)
+        if trust.require_encryption:
+            raise ProfileError("encryption required: join needs an authenticated nm1_ grant")
         _org_entry(args, trust)
     else:
         offered = Trust.from_mapping(bundle, source="the nm1_ invite token")
+        if pin is not None and pin.vpn_only:
+            if _endpoint(offered) != _endpoint(pin):
+                raise _vpn_pin_refusal("this home's declaration", pin, "this invite", offered)
+        elif offered.vpn_only:
+            # An address in a VPN range is not a VPN endpoint. Only a declaration
+            # provisioned on this machine says which relay is the corporate one.
+            raise ProfileError(
+                "this invite asks for VPN-only transport, and a VPN endpoint is trusted only "
+                "from a locally pinned declaration, never from an invite: install the "
+                "campaign's pinned nostr.toml first, then join. Nothing was sent or written")
+        if "expires_at" not in extra and ("grant_author" in extra or offered.require_encryption
+                                          or (pin is not None and (pin.vpn_only
+                                                                   or pin.require_encryption))):
+            raise ProfileError("this invite carries no expires_at, and a signed grant or a "
+                               "VPN-only home takes only an invite that says when it lapses. "
+                               "Nothing was sent or written")
         _org_entry(args, offered)
         trust, target, differs = _join_declaration(args, offered, topic)
+        if pin and pin.relay_pubkey:
+            if ((offered.relay, offered.campaign) != (pin.relay, pin.campaign)
+                    or offered.relay_pubkey not in (None, pin.relay_pubkey)):
+                raise ProfileError("invite conflicts with the pinned campaign relay")
+            trust = replace(trust, relay_pubkey=pin.relay_pubkey)
+        if pin and pin.vpn_only:
+            trust = replace(trust, vpn_only=True)
+        if ("grant_author" in extra or trust.require_encryption or offered.require_encryption
+                or (pin and pin.require_encryption)):
+            if pin is None and target is None:
+                pin = trust  # an independently provisioned topic declaration
+            if pin is None:
+                raise ProfileError("install a pinned relay and room authorities before joining")
+            verified = _grant_trust(pin, offered, extra)
+            trust = replace(verified, vpn_only=verified.vpn_only or trust.vpn_only)
+            if offered.group:
+                target = _topic_path(args, offered.group)
+            elif _mapping(trust) != _mapping(pin):
+                target = Path(args.trust or _default_trust_path(args))
+            differs = []
     advertised = _advertised(trust, args)
     if not advertised["advertises_private"]:
         raise ProfileError(
@@ -773,7 +1048,7 @@ def cmd_relay_join(args) -> dict:
                 code=extra["group_code"], proof=keyrings.redeem_proof(
                     extra["group_code"], session.pubkey, extra["redeem"]))
         if target is not None:              # the relay took it: now it is kept
-            _write_trust_file(target, bundle)
+            _write_trust_file(target, _mapping(trust))
         if topic:
             ring.save()
             session.sync_keyring()
@@ -796,6 +1071,7 @@ def cmd_relay_join(args) -> dict:
                            f"{trust.keyring}`")
         if member:
             out["member"] = member
+            out.update(_first_display_name(args))
             if session.trust.keyring is None or session.trust.epoch_keys is not None:
                 body = f"{member} joined campaign {trust.campaign} ({ident.npub})"
                 receipt = NostrRelayChannelBackend(session).post(
@@ -820,11 +1096,52 @@ def cmd_relay_join(args) -> dict:
             f"this machine already declares this campaign and kept its own declaration; "
             f"the token declared {', '.join(differs)} differently and none of it was "
             "taken. To adopt the token's, move that file away yourself and join again")
-    if bundle is not None and args.home is None and not args.trust:
-        installed = _auto_install_harnesses()
-        if installed:
-            out["installed"] = installed
     return out
+
+
+def _first_display_name(args) -> dict:
+    """The name a seat gives itself when it joins (`--as`) is the name its posts carry
+    as `owner`, when it has none saved yet: a name already saved stands, and a name an
+    inviter put in the token is the inviter's word, announced and not saved. The invite
+    is spent by now, so a name that cannot be saved is said in the join's own answer
+    and never fails the join."""
+    own = getattr(args, "member", None)
+    if not own:
+        return {}
+    try:
+        if display_name(args.identity, base=args.home) is not None:
+            return {}
+        save_display_name(args.identity, own, base=args.home)
+    except IdentityError as exc:
+        return {"display_name_not_saved": str(exc)}
+    return {"display_name": own.strip()}
+
+
+def _grant_trust(pin: Trust, offered: Trust, extra: dict) -> Trust:
+    if ((offered.relay, offered.campaign) != (pin.relay, pin.campaign)
+            or (offered.relay_auth_url or offered.relay) != (pin.relay_auth_url or pin.relay)
+            or (pin.group and offered.group != pin.group)):
+        raise ProfileError("invite does not match the pinned relay, campaign or topic")
+    author = extra.get("grant_author")
+    if author not in pin.operator_pubkeys | pin.invite_pubkeys or (
+            extra.get("topic") and extra["owner"] != author):
+        raise ProfileError("invite grant requires a signature from a pinned room authority")
+    if offered.group != offered.keyring:
+        raise ProfileError("invite grant does not bind the requested topic")
+    if offered.relay_pubkey and pin.relay_pubkey != offered.relay_pubkey:
+        raise ProfileError("invite grant conflicts with the pinned relay_pubkey")
+    # Grants supply membership and keys. Only the local pin supplies destinations and rosters.
+    if offered.group:
+        return replace(_as_topic(pin, offered.group), require_encryption=True)
+    if pin.campaign_key and offered.campaign_key != pin.campaign_key:
+        raise ProfileError("invite grant conflicts with the pinned campaign key")
+    trust = replace(pin, campaign_key=offered.campaign_key, require_encryption=True)
+    _ = trust.ring
+    return trust
+
+
+def cmd_relay_join(args) -> dict:
+    return _redeem_invite(args, _invite_input(args), pin=_join_pin(args))
 
 
 def cmd_relay_check(args) -> dict:
@@ -848,19 +1165,104 @@ def cmd_relay_check(args) -> dict:
             allowed, why = may_read(session, {"#h": [trust.group]}) if access else (False, said)
             group = {"id": trust.group, "access": allowed, "relay_said": why}
     max_limit = advertised.get("max_limit")
+    page_limit = (page_limit_for(max_limit) if max_limit is None or max_limit >= 1
+                  else None)
     ok = advertised["advertises_private"] and access and (group is None or group["access"])
     return {"ok": ok, "relay": trust.relay, "npub": _identity(args).npub,
             "advertised": advertised, "authenticated": True,
             "relay_access": access, "relay_said": said, "group": group,
-            "page_limit": PAGE_LIMIT,
-            "page_limit_within_relay_max": None if max_limit is None
-            else max_limit >= PAGE_LIMIT,
+            "page_limit": page_limit,
+            "page_limit_source": "the relay's max_limit" if page_limit is not None
+            and page_limit < PAGE_LIMIT else "PAGE_LIMIT",
+            "page_limit_within_relay_max": None if max_limit is None or page_limit is None
+            else max_limit >= page_limit,
             "schnorr_backend": secp256k1.BACKEND,
             "note": "`advertised` is what the relay says of itself. `relay_access` is what "
                     "it did for this key. Neither shows that it turns strangers away: "
                     "run `relay check` with a key that was never enrolled and expect "
                     "relay_access false",
             "_exit": 0 if ok else 1}
+
+
+def cmd_relay_probe(args) -> dict:
+    """Read-only: whether any relay qualifies for Crosswire's private mode, from its
+    NIP-11 document and one WebSocket that sends nothing. Exit 1 unless it does."""
+    pin = _trust_if_declared(args)
+    report = selfhost.probe(args.url, timeout_s=args.timeout_seconds,
+                            vpn_only=bool(pin and pin.vpn_only),
+                            allow_cleartext=args.allow_cleartext)
+    code = 0 if report["ready_for_private_mode"] else 1
+    if args.json:
+        return {**report, "_exit": code}
+    return {"_text": selfhost.render_probe(report), "_exit": code}
+
+
+def _global_argv(args) -> list[str]:
+    """The top-level flags this command ran under, to run another command under them."""
+    argv = ["--identity", args.identity, "--timeout-seconds", str(args.timeout_seconds)]
+    if args.home:
+        argv += ["--home", str(args.home)]
+    if args.trust:
+        argv += ["--trust", str(args.trust)]
+    return argv
+
+
+def cmd_relay_init(args) -> dict:
+    """The Docker Compose relay in one step. Writes compose.yaml, Caddyfile, relay.yaml
+    and a 0600 .env (RELAY_HOST and a fresh signing key) into --dir, keeping whatever is
+    already there unless --force (and an existing signing key always). With --up it then
+    starts the stack, waits (--timeout-seconds) for both NIP-11 gates, runs `setup
+    --compose` for this machine's key and prints the first single-use join link."""
+    host = selfhost.check_host(args.host)
+    directory = Path(args.dir).expanduser().resolve()
+    compose_file = directory / "compose.yaml"
+    url = selfhost.relay_url(host)
+    campaign = args.campaign or DEFAULT_PUBLIC_CAMPAIGN
+    steps = selfhost.plan(directory, host, force=args.force)      # refuses before writing
+    out: dict = {"dir": str(directory), "host": host, "relay": url}
+    if args.up:
+        selfhost.require_docker()
+        _org_entry_for(args, campaign, url)
+        data = selfhost.data_dir(directory)
+    out["files"] = selfhost.apply(directory, steps)
+    if not args.up:
+        out["next"] = [
+            f"on Linux, once: sudo install -d -o {selfhost.RELAY_UID} -g "
+            f"{selfhost.RELAY_UID} {directory / selfhost.DATA_DIR}",
+            f"crosswire relay init --host {host} --dir {directory} --up   (starts it, waits "
+            "for its gates, enrolls your key, prints the first join link)"]
+        out["keep_private"] = (f"{directory / selfhost.ENV_FILE} holds the relay's signing "
+                               f"key, and {directory / selfhost.DATA_DIR} its events: back "
+                               "both up, and keep both out of Git")
+        return out
+    out["data_dir"] = data
+    out["compose_up"] = " ".join(selfhost.compose_up(compose_file, echo=sys.stderr.write))
+    pin = _trust_if_declared(args)
+    out["gates"] = selfhost.wait_for_gates(url, timeout_s=args.timeout_seconds,
+                                           vpn_only=bool(pin and pin.vpn_only))
+    setup_args = build_parser().parse_args(
+        [*_global_argv(args), "setup", "--relay", url, "--campaign", campaign,
+         "--compose", str(compose_file)])
+    _from_environment(setup_args)
+    out["setup"] = cmd_setup(setup_args)
+    trust = Trust.load(Path(out["setup"]["trust_file"]))
+    invite = RelayAdmin.compose(str(compose_file),
+                                timeout_s=args.timeout_seconds).create_invite()
+    token = _encode_invite_token(trust, invite["code"], signer=_grant_signer(args, trust),
+                                 expires_at=_invite_expiry(invite))
+    link = _join_url(trust, token)
+    print("warning: this output carries a bearer secret (the join link and its token); "
+          "send it privately, to one person", file=sys.stderr)
+    out["invite"] = {"join_url": link, "token": token, "max_uses": invite["max_uses"],
+                     "expires_at": invite["expires_at"],
+                     "via": "the relay's admin CLI (docker compose exec)",
+                     "join": f"crosswire join '{link}'"}
+    out["next"] = [f"crosswire relay probe {url}",
+                   "crosswire invite <name>   (one more single-use link)"]
+    out["keep_private"] = (f"{directory / selfhost.ENV_FILE} holds the relay's signing key, "
+                           f"and {directory / selfhost.DATA_DIR} its events: back both up, "
+                           "and keep both out of Git")
+    return out
 
 
 def _claim_file(path: str) -> int:
@@ -893,18 +1295,33 @@ def _hand_out(args, minted, wrap) -> dict:
                                      "role", "role_note", "epochs_in_token") if k in secret}}
 
 
+def _grant_signer(args, trust):
+    if not trust.require_encryption:
+        return None
+    signer = _identity(args).signer(timeout_s=args.timeout_seconds)
+    if signer.pubkey not in trust.operator_pubkeys | trust.invite_pubkeys:
+        raise ProfileError("only a pinned room authority may issue an invite grant")
+    if trust.keyring is None:
+        _ = trust.ring
+    return signer
+
+
 def cmd_relay_invite(args) -> dict:
     """One single-use relay invite. Minted over the WebSocket (NIP-43 kind 28935) when
     the relay lets members do that; through the relay's admin CLI only when asked for
     (`--admin`, or a reach flag). With `--bundle` (the `invite` alias) it also carries a
     self-contained `token` (`nm1_...`) and a one-line join command."""
     member = getattr(args, "member", None) or getattr(args, "member_name", None)
-    trust = _trust(args) if getattr(args, "bundle", False) else None
+    bundled = getattr(args, "bundle", False) or transport.enabled("CROSSWIRE_REQUIRE_ENCRYPTION")
+    trust = _trust(args) if bundled else _trust_if_declared(args)
+    bundled = bundled or bool(trust and trust.require_encryption)
+    signer = _grant_signer(args, trust) if bundled else None
 
     def wrap(invite: dict) -> dict:
-        if trust is None:
+        if not bundled:
             return invite
-        token = _encode_invite_token(trust, invite["code"], member=member)
+        token = _encode_invite_token(trust, invite["code"], member=member, signer=signer,
+                                     expires_at=_invite_expiry(invite))
         return {**invite, **({"member": member} if member else {}), "token": token,
                 "join_url": _join_url(trust, token),
                 "one_liner": f"uvx --from git+https://github.com/awowIO/crosswire "
@@ -955,49 +1372,84 @@ def cmd_resolve(args) -> dict:
 
 # ------------------------------------------------------------------------------- bus
 def cmd_post(args) -> dict:
-    body = _text(args.message)
-    refs = tuple(args.ref)
-    key = args.idempotency_key or _content_key(
-        args.topic, body, args.kind, args.subject, refs, args.reply_to)
+    """`--reply-to` may be a prefix of at least 8 hex digits: it is resolved against
+    the journal (`resolve_reply`) before the message is signed, and a reply to no
+    message, or to one of several, is refused. `meta` (`origin`) goes along unless
+    `--no-meta` or CROSSWIRE_NO_META: where it was written (machine, harness, session)
+    and by whom (`_posting_as`: owner, agent, workspace)."""
+    journal = _journal(args)
+    named = ({} if origin.suppressed(flag=args.no_meta)
+             else _posting_as(args, _session_id(args)))
+    said = {"body": _text(args.message), "kind": args.kind, "subject": args.subject,
+            "refs": tuple(args.ref), "to": _listed(args.to), "urgency": args.urgency,
+            "meta": origin.meta(no_meta=args.no_meta, session=args.session_id, **named)}
+    Message(**said, reply_to=None)          # refused before the relay is dialled
     with _session(args) as session:
-        receipt = NostrRelayChannelBackend(session).post(
-            args.topic, Message(body=body, kind=args.kind, subject=args.subject, refs=refs,
-                                reply_to=args.reply_to), key=key)
-        return _with_rejected(session, receipt.to_dict())
+        channel = NostrRelayChannelBackend(session)
+        reply_to = channel.resolve_reply(journal, args.reply_to) if args.reply_to else None
+        message = Message(**said, reply_to=reply_to)
+        key = args.idempotency_key or message_key(journal, message)
+        receipt = channel.post(journal, message, key=key)
+        out = receipt.to_dict()
+        if reply_to is not None and reply_to != args.reply_to:
+            out["reply_to"] = reply_to
+        return _with_rejected(session, out)
 
 
 def cmd_read(args) -> dict:
+    journal = _journal(args)
     with _session(args) as session:
         messages = [m for m in NostrRelayChannelBackend(session).history(
-                        args.topic, after=args.after)
+                        journal, after=args.after)
                     if (not args.kind or m.kind == args.kind)
                     and all(ref in m.refs for ref in args.ref)]
-        return _with_rejected(session, {"topic": args.topic,
+        return _with_rejected(session, {"topic": journal,
                                         "messages": [m.to_dict() for m in messages]})
 
 
 def cmd_watch(args) -> dict:
+    journal = _journal(args)
     with _session(args) as session:
-        seat = _seat(args)
-        messages = NostrRelayChannelBackend(session).watch(args.topic, seat,
-                                                           wait_s=args.wait_seconds)
+        seat, me = _seat(args), _session_id(args)
+        keep = Relevance(seat, session.pubkey, for_me=args.for_me, kinds=_kinds(args),
+                         session_id=me, harness=origin.harness())
+        messages = NostrRelayChannelBackend(session, session_id=me).watch(
+            journal, seat, wait_s=args.wait_seconds, keep=keep if keep.filters else None)
+        rows = [m.to_dict() for m in messages]
+        if args.headers_only:
+            rows = [{k: v for k, v in row.items() if k != "body"} for row in rows]
         return _with_rejected(session, {
-            "topic": args.topic, "seat": seat, "messages": [m.to_dict() for m in messages],
-            "next": "each message stays pending for this seat until `ack` settles it"})
+            "topic": journal, "seat": seat, "messages": rows,
+            "next": "each message stays pending for this seat until `ack` settles it"
+                    + ("; `read` or MCP mailbox_history(id) gives a whole message"
+                       if args.headers_only else "")})
+
+
+def cmd_listen(args) -> dict:
+    return spool.listen(args)
+
+
+def cmd_spool(args) -> str:
+    """Zero bytes when there is nothing to surface: a hook then adds nothing at all."""
+    return spool.show(home(args.home), args.identity, _seat(args), fmt=args.format,
+                      least=args.urgency, mark_seen=args.mark_seen,
+                      session=_session_id(args))
 
 
 def cmd_ack(args) -> dict:
+    journal = _journal(args)
     with _session(args) as session:
         receipts = NostrRelayChannelBackend(session).ack_many(
-            args.topic, _seat(args), args.msg_ids, disposition=args.disposition,
+            journal, _seat(args), args.msg_ids, disposition=args.disposition,
             result_ref=args.result_ref, note=args.note)
         return _with_rejected(session, {"acked": [r.to_dict() for r in receipts]})
 
 
 def cmd_seal(args) -> dict:
+    journal = _journal(args)
     with _session(args) as session:
         return _with_rejected(session,
-                              NostrRelayChannelBackend(session).seal(args.topic).to_dict())
+                              NostrRelayChannelBackend(session).seal(journal).to_dict())
 
 
 # ------------------------------------------------------------------ campaign records
@@ -1012,7 +1464,7 @@ def cmd_heartbeats(args) -> dict:
     with _session(args) as session:
         beats = session.watch_heartbeats(wait_s=args.wait_seconds, stop_after=args.count)
         return _with_rejected(session, {"waited_seconds": args.wait_seconds, "heartbeats": [
-            {**beat.to_payload(), "author": _npub(event.pubkey),
+            {**beat.to_payload(), "authority": PEER, "author": _npub(event.pubkey),
              "created_at": event.created_at} for beat, event in beats]})
 
 
@@ -1030,7 +1482,8 @@ def cmd_checkpoint_get(args) -> dict:
         author = bech32.pubkey_hex(args.author) if args.author else None
         found = session.get_checkpoint(_seat(args), author=author)
         return _with_rejected(session, {"seat": _seat(args),
-                                        "checkpoint": found.to_payload() if found else None})
+                                        "checkpoint": {**found.to_payload(), "authority": PEER}
+                                        if found else None})
 
 
 def cmd_route_put(args) -> dict:
@@ -1045,11 +1498,12 @@ def cmd_route_put(args) -> dict:
 
 def cmd_route_list(args) -> dict:
     with _session(args) as session:
-        return _with_rejected(session, {"routes": [r.to_payload() for r in session.routes()]})
+        return _with_rejected(session, {"routes": [
+            {**r.to_payload(), "authority": PEER} for r in session.routes()]})
 
 
 def _condition_dict(event, condition: Condition) -> dict:
-    return {"event_id": event.id, "reviewer": _npub(event.pubkey),
+    return {"authority": PEER, "event_id": event.id, "reviewer": _npub(event.pubkey),
             "created_at": event.created_at, **condition.to_payload()}
 
 
@@ -1082,10 +1536,10 @@ def cmd_claim_list(args) -> dict:
         decided: dict[str, list] = {}
         for decision, event in session.decisions():
             decided.setdefault(decision.claim, []).append(
-                {"outcome": decision.outcome, "reason": decision.reason,
+                {"authority": PEER, "outcome": decision.outcome, "reason": decision.reason,
                  "decision_id": event.id, "reviewer": _npub(event.pubkey)})
         return _with_rejected(session, {"claims": [
-            {"event_id": event.id, "author": _npub(event.pubkey),
+            {"authority": PEER, "event_id": event.id, "author": _npub(event.pubkey),
              "created_at": event.created_at, "goal_event": (event.values("e") or [None])[0],
              "status": "decided" if event.id in decided else "proposal",
              "decisions": decided.get(event.id, []), **claim.to_payload()}
@@ -1135,10 +1589,11 @@ def cmd_handoff_read(args):
             if not packets:
                 raise ProfileError("no handoff packet to render")
             packet, event, addressed = packets[0]
-            return packet.render({"event": event.id, "from": _npub(event.pubkey),
+            return packet.render({"authority": PEER, "event": event.id, "from": _npub(event.pubkey),
                                   "for-seat": addressed or "anyone"})
         return _with_rejected(session, {"for_seat": seat or "every seat", "handoffs": [
-            {"event_id": event.id, "from": _npub(event.pubkey), "for_seat": addressed,
+            {"authority": PEER, "event_id": event.id, "from": _npub(event.pubkey),
+             "for_seat": addressed,
              "created_at": event.created_at, **packet.to_payload()}
             for packet, event, addressed in packets]})
 
@@ -1156,8 +1611,8 @@ def cmd_handoff_materialize(args) -> dict:
             "condition": condition.condition, "revision": condition.rev,
             "state": condition.state, "head": event.id, "reviewer": _npub(event.pubkey),
             "decision": condition.last_decision or "none",
-            "claim": condition.last_claim or "none"})
-        result = {"condition": condition.condition, "revision": condition.rev,
+            "authority": PEER, "claim": condition.last_claim or "none"})
+        result = {"authority": PEER, "condition": condition.condition, "revision": condition.rev,
                   "state": condition.state, "reviewer": _npub(event.pubkey),
                   **packet.to_payload()}
         result.update(bridge.deliver_handoff(text, packet.open_condition.splitlines()[0],
@@ -1217,7 +1672,10 @@ def _sealed(args, trust: Trust) -> bool:
     --plain; a root campaign's stay plain, as v0.1 seats expect, unless --encrypt."""
     if args.plain and args.encrypt:
         raise ProfileError("choose one of --plain and --encrypt")
-    return args.encrypt or (trust.keyring is not None and not args.plain)
+    if trust.require_encryption and args.plain:
+        raise ProfileError("encryption required: plaintext blob transfers are disabled")
+    return (trust.require_encryption or args.encrypt
+            or (trust.keyring is not None and not args.plain))
 
 
 def cmd_blob_put(args) -> dict:
@@ -1248,14 +1706,15 @@ def _topic_trust(args) -> Trust:
         raise ProfileError(f"this machine has no topic {args.group!r} ({path}): create it "
                            "with `topic create` (which also restores a keeper's ring from "
                            "its backup), join it from its nm1_ token, or `topic request-join`")
-    return Trust.load(path)
+    return _load_declaration(args, path)
 
 
 def _as_topic(root: Trust, group: str) -> Trust:
     """The declaration of topic `group` inside the campaign `root` declares: the same
     relay, campaign and rosters, the group's `h` tag, and its own keyring. It carries no
     campaign_key: the topic's keys live only in its keyring."""
-    return replace(root, group=group, keyring=group, campaign_key=None, epoch_keys=None)
+    return replace(root, group=group, keyring=group, campaign_key=None, epoch_keys=None,
+                   invite_pubkeys=root.invite_pubkeys if root.group == group else frozenset())
 
 
 def _keeper(args) -> tuple[Trust, KeyRing]:
@@ -1352,6 +1811,7 @@ def cmd_topic_invite(args) -> dict:
     `--role write-only` token holds no key at all: its holder is admitted to the group
     and writes sealed mail to the keeper."""
     trust, ring = _keeper(args)
+    signer = _grant_signer(args, trust)
     write_only = args.role == "write-only"
     if write_only and args.history is not None:
         raise ProfileError("--history says which epochs a newcomer is given, and a "
@@ -1395,7 +1855,8 @@ def cmd_topic_invite(args) -> dict:
             extra.update(epochs={str(e): ring.epochs[e] for e in got["epochs"]},
                          current=max(got["epochs"]))
         token = _encode_invite_token(trust, got["relay_invite"]["code"], member=args.member,
-                                     extra=extra)
+                                     extra=extra, signer=signer,
+                                     expires_at=_invite_expiry(got["relay_invite"]))
         return {**result, "epochs_in_token": got["epochs"], "token": token,
                 "join_url": _join_url(trust, token),
                 "via": got["relay_invite"].get("via", "admin CLI"),
@@ -1571,7 +2032,8 @@ def cmd_mail_approve(args) -> dict:
     with _session(args) as session:
         box = _dropbox(args, session)
         review = box.review(args.id)
-        print(json.dumps(review, indent=2, ensure_ascii=False), flush=True)
+        print(json.dumps(display({**review, "authority": PEER}), indent=2, ensure_ascii=False),
+              flush=True)
         answer = input('\nType "approve" to release it to your agent and stage its files, '
                        '"decline" to reject it; anything else keeps it pending: ').strip()
         if answer not in ("approve", "decline"):
@@ -1586,7 +2048,9 @@ def cmd_mail_ack(args) -> dict:
 
 
 def cmd_status(args):
-    with _session(args) as session:
+    """Read-only: it publishes nothing and writes no file. Claims are settled, and the
+    ring synced, by the commands that read the mail (`mail read`, `acl list`)."""
+    with _session(args, sync_keys=False) as session:
         counts = _dropbox(args, session).status()
     return Dropbox.hook_line(counts) if args.hook else counts
 
@@ -1659,29 +2123,78 @@ def cmd_ui(args) -> dict:
     return serve(args)
 
 
+def _resolve_mcp_persona(args) -> None:
+    """When `mcp` starts without an explicit `--persona` or `NOSTR_MAILBOX_IDENTITY`,
+    honor `mcp_persona` declared in `<home>/nostr.toml` (fail closed if that identity
+    cannot be opened, never silently falling back to `default`)."""
+    if getattr(args, "_identity_explicit", False):
+        return
+    root = home(args.home)
+    root_trust = root / "nostr.toml"
+    if not root_trust.is_file():
+        return
+    declared = Trust.load(root_trust)
+    if not declared.mcp_persona:
+        return
+    try:
+        load_identity(declared.mcp_persona, base=root)
+    except IdentityError as exc:
+        raise ProfileError(
+            f"{root_trust} declares mcp_persona = {declared.mcp_persona!r}, which could not "
+            f"be loaded ({exc}). Run `crosswire --persona {declared.mcp_persona} init` or "
+            "pass --persona explicitly; refusing to fall back to 'default'") from exc
+    args.identity = declared.mcp_persona
+
+
 def cmd_mcp(args) -> str | dict:
     """Serve the MCP tools on stdin and stdout until stdin closes. Returns "": stdout
     carries the protocol, and nothing else may be printed on it. The root flags are the
     server's defaults: --trust declares its default org, --topic puts its default scope
     in that topic, and --timeout-seconds applies to every command it runs. With --http
-    (or --bind, --port) it serves HTTP instead, until Ctrl-C (`mcp_http.serve`)."""
+    (or --bind, --port) it serves HTTP instead, until Ctrl-C (`mcp_http.serve`). Either
+    way it watches its channels while it runs (`watcher`), unless --no-watcher. On stdio
+    a post's `files` come from the working directory, or from each --attach-root instead
+    (`mcp.attach_roots`)."""
     from . import mcp_http
     from .mcp import serve_stdio
+    _resolve_mcp_persona(args)
     address = mcp_http.http_address(args.http, args.bind, args.port)
     if address is not None:
+        if args.attach_root:
+            raise NostrError("--attach-root says where a stdio client's files come from; an "
+                             "HTTP client may be on another machine and is offered no "
+                             "`files` at all")
         return mcp_http.serve(args, address)
     if args.token is not None or args.token_file is not None or args.no_auth:
         raise NostrError("--token, --token-file and --no-auth say how HTTP clients "
                          "authenticate; stdio has none. Serve HTTP with --http (or --bind, "
                          "--port)")
     if serve_stdio(home_dir=args.home, default_persona=args.identity, trust=args.trust,
-                   topic=args.topic_trust, timeout_seconds=args.timeout_seconds):
+                   topic=args.topic_trust, timeout_seconds=args.timeout_seconds,
+                   watch=not args.no_watcher, results=args.results,
+                   attach_root=args.attach_root):
         raise NostrError("the MCP session ended on a frame it could not read (cut short, "
                          "or over the frame cap); the client was answered -32700 with why")
     return ""
 
 
+def cmd_telemetry(args) -> dict:
+    """Summarize this machine's MCP usage log (`telemetry`): totals, then calls, errors,
+    latency (p50, p95, max) and byte and estimated-token cost by tool, channel, harness,
+    transport and method, costliest first. It reads the log and changes nothing."""
+    from . import telemetry
+    return telemetry.summary(args.path, since=args.since)
+
+
 # ---------------------------------------------------------------------------- parser
+def _instant(text: str):
+    from .telemetry import instant
+    try:
+        return instant(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an ISO 8601 date or time") from exc
+
+
 def _seconds(text: str) -> float:
     try:
         value = float(text)
@@ -1732,6 +2245,16 @@ def build_parser(prog: str = "nostr-mailbox",
         parser.add_argument("--seat",
                             help=f"seat handle (or {SEAT_ENV}; default: the identity name)")
 
+    def session_id(parser) -> None:
+        parser.add_argument("--session-id",
+                            help=f"this session (or {origin.SESSION_ENV}, else the harness's "
+                                 "own): this key's posts from other sessions reach it")
+
+    def journal(parser) -> None:
+        parser.add_argument("--allow-journal", action="store_true",
+                            help="with --topic, use a journal other than bus or inbox on "
+                                 "purpose")
+
     def wake(parser) -> None:
         parser.add_argument("--wake-file", help="append one wake line to this file "
                                                 "(a harness monitor tails it)")
@@ -1781,16 +2304,45 @@ def build_parser(prog: str = "nostr-mailbox",
     p = add(sub, "join", cmd_relay_join,
             "join in one command from an nm1_ token (auto-creates key, nostr.toml, and plugin)")
     p.add_argument("token", nargs="?", help="nm1_ invite token (or '-' for stdin)")
-    p.add_argument("--as", dest="member", help="your name to announce on the bus")
+    p.add_argument("--as", dest="member",
+                   help="your name: announced on the bus, and saved as this seat's display "
+                        "name (the owner its posts carry) when it has none")
     p.add_argument("--code-file", help="file holding the invite ('-' for stdin)")
 
-    p = add(sub, "init", cmd_init, "generate a key (mode 0600), or register an external signer")
+    p = add(sub, "init", cmd_init, "generate a key (sealed under an OS vault, or a 0600 file), "
+                                   "or register an external signer")
     p.add_argument("--name", help="identity to create (default: --identity)")
     p.add_argument("--signer-command", help="program that signs: event JSON in, signed JSON out")
     p.add_argument("--signer-socket", help="Unix socket of a `signer serve`")
     p.add_argument("--pubkey", help="npub or hex of the externally held key")
     p = add(sub, "id", cmd_id, "show an identity's npub and hex public key (never the secret)")
     p.add_argument("--name", help="identity to show (default: --identity)")
+    p = add(sub, "whoami", cmd_whoami,
+            "what a post from here says of its sender (owner, agent, workspace, machine, "
+            "harness, session), and save the seat's display name or this session's handle")
+    p.add_argument("--owner", metavar="NAME",
+                   help=f"save the seat's display name, carried as owner (or "
+                        f"{origin.OWNER_ENV} for this shell; blank: none)")
+    p.add_argument("--from-profile", action="store_true",
+                   help="save as owner the name this key's kind 0 profile gives it on the "
+                        "campaign's relay (one read; nothing is published)")
+    p.add_argument("--agent", metavar="HANDLE",
+                   help=f"save this session's handle, carried as agent (or "
+                        f"{origin.AGENT_ENV} for this shell; blank: its codename again)")
+    session_id(p)
+
+    vaults = group("vault", "how this home keeps its keys: sealed under an OS-held key "
+                            "(macOS Keychain, Secret Service, systemd-creds) or plaintext "
+                            f"0600 files ({vault.STORE_ENV})")
+    add(vaults, "status", cmd_vault_status,
+        "the home's custody, each key file sealed or plaintext, and the vaults on offer")
+    p = add(vaults, "migrate", cmd_vault_migrate,
+            "move every identity and keyring file under a custody, each read back before "
+            "its old copy is replaced")
+    p.add_argument("--to", choices=vault.CHOICES, default=vault.AUTO,
+                   help="auto (default): the vault the home declares, else this platform's; "
+                        "or a vault by name; or plaintext, to move the home to another "
+                        "machine or a headless seat")
 
     signer = group("signer", "sign for a container seat that holds no key")
     p = add(signer, "serve", cmd_signer_serve, "serve this identity on a Unix socket (0600)")
@@ -1804,13 +2356,44 @@ def build_parser(prog: str = "nostr-mailbox",
     p.add_argument("--blossom-server", help="sign blob get/upload for this host[:port] only "
                                             "(default: the trust file's blob server)")
 
-    relay = group("relay", "join the relay; invite, add and revoke members")
+    relay = group("relay", "join the relay; invite, add and revoke members; probe any "
+                           "relay; set up your own")
     p = add(relay, "join", cmd_relay_join, "redeem a single-use invite (NIP-43)")
     p.add_argument("token", nargs="?", help="nm1_ invite token (or '-' for stdin)")
     p.add_argument("--code-file", help="file holding the invite ('-' for stdin); a terminal "
                                        "is prompted without echo")
     add(relay, "check", cmd_relay_check,
         "what the relay advertises, and what it lets this key do; exit 1 unless all hold")
+    patience = ("how long to wait for the relay (default: the top-level "
+                f"--timeout-seconds, {DEFAULT_WAIT_S:g})")
+    p = add(relay, "probe", cmd_relay_probe,
+            "read-only: is any relay ready for Crosswire private mode? Reads its NIP-11 "
+            "document and opens one WebSocket that sends nothing; exit 1 unless ready")
+    p.add_argument("url", help="the relay's wss:// URL")
+    p.add_argument("--json", action="store_true", help="print the machine-readable report")
+    p.add_argument("--allow-cleartext", action="store_true",
+                   help="probe a ws:// relay that is not on loopback")
+    p.add_argument("--timeout-seconds", type=_patience, default=argparse.SUPPRESS,
+                   help=f"{patience}; a relay that never challenges takes this long")
+    p = add(relay, "init", cmd_relay_init,
+            "write a self-hosted relay's Docker Compose stack (compose.yaml, Caddyfile, "
+            "relay.yaml, a 0600 .env); with --up start it, enroll this key and print the "
+            "first join link")
+    p.add_argument("--host", required=True,
+                   help="the DNS name that points at this host (e.g. relay.example.com)")
+    p.add_argument("--dir", default=selfhost.DEFAULT_DIR,
+                   help=f"where the stack goes (default: ./{selfhost.DEFAULT_DIR})")
+    p.add_argument("--up", action="store_true",
+                   help="docker compose up -d, wait for both gates, run setup --compose, and "
+                        "print the first single-use join link")
+    p.add_argument("--campaign",
+                   help=f"campaign slug for setup (with --up; default: {DEFAULT_PUBLIC_CAMPAIGN})")
+    p.add_argument("--force", action="store_true",
+                   help="replace stack files that differ from the shipped ones, and change "
+                        "RELAY_HOST in .env; an existing signing key is kept regardless")
+    p.add_argument("--timeout-seconds", type=_patience, default=argparse.SUPPRESS,
+                   help=f"{patience}; with --up, the bound on waiting for both gates (a first "
+                        "start that obtains a TLS certificate can need more)")
     p = add(relay, "invite", cmd_relay_invite,
             "create one single-use invite (over the WebSocket, or the admin CLI)")
     reach(p, admin=True)
@@ -1849,18 +2432,66 @@ def build_parser(prog: str = "nostr-mailbox",
                    help="handoff, finding, question, answer, claim, checkpoint, …")
     p.add_argument("--subject", default="")
     p.add_argument("--ref", action="append", default=[])
-    p.add_argument("--reply-to")
+    p.add_argument("--reply-to", metavar="ID",
+                   help="the message answered: its id, or at least its first 8 hex digits")
+    p.add_argument("--to", action="append", default=[], metavar="SEAT",
+                   help="address a seat (name or npub; repeatable or comma-separated)")
+    p.add_argument("--urgency", choices=URGENCIES,
+                   help="default: action for handoff, question, alert, or an addressed "
+                        "message or reply; fyi otherwise")
     p.add_argument("--idempotency-key")
+    p.add_argument("--no-meta", action="store_true",
+                   help=f"send no meta at all: no machine, harness, session_id, owner, "
+                        f"agent or workspace (or {origin.NO_META_ENV}=1; "
+                        f"{origin.META_KEYS_ENV} names the only keys to send)")
+    p.add_argument("--agent", metavar="HANDLE",
+                   help=f"this post's agent handle (or {origin.AGENT_ENV}; default: the one "
+                        "`whoami --agent` saved for this session, else its codename)")
+    session_id(p)
+    journal(p)
     p = add(sub, "read", cmd_read, "replay a topic's history without consuming it")
     p.add_argument("topic", nargs="?", default=BUS)
     p.add_argument("--after", help="id of a message already read: everything from its "
                                    "second onward (may repeat, never skips)")
     p.add_argument("--kind")
     p.add_argument("--ref", action="append", default=[])
+    journal(p)
+    def relevance(parser) -> None:
+        parser.add_argument("--kinds", action="append", metavar="KIND[,KIND]",
+                            help="keep only these message kinds")
+
     p = add(sub, "watch", cmd_watch, "this seat's unsettled messages; waits when there are none")
     p.add_argument("topic", nargs="?", default=BUS)
     seat(p)
+    session_id(p)
+    journal(p)
     p.add_argument("--wait-seconds", type=_seconds, default=DEFAULT_WAIT_S)
+    p.add_argument("--for-me", action="store_true",
+                   help="only messages addressed to this seat, replies to its own, and "
+                        "blockers")
+    relevance(p)
+    p.add_argument("--headers-only", action="store_true", help="leave out each body")
+    p = add(sub, "listen", cmd_listen,
+            "keep this seat's spool of relevant messages current: a local file the "
+            "`spool` command (and the harness hooks) read without touching the relay")
+    p.add_argument("--channel", help="'bus' (default), a topic id, or org/<campaign>/bus")
+    seat(p)
+    session_id(p)
+    relevance(p)
+    p.add_argument("--include-broadcasts", action="store_true",
+                   help="spool every peer message, not only those for this seat")
+    p.add_argument("--once", action="store_true",
+                   help="exit 0 as soon as a new relevant message is spooled")
+    p.add_argument("--no-reconnect", action="store_true",
+                   help="end on a dropped connection instead of dialling again (--once never "
+                        "dials again)")
+    p.add_argument("--timeout-seconds", dest="listen_seconds", type=_seconds,
+                   help="stop after this long (with --once: exit 1 if nothing was spooled)")
+    p = add(sub, "spool", cmd_spool,
+            "this seat's spooled messages, read from the local file only (no relay); "
+            "prints nothing at all when none match")
+    seat(p)
+    spool.add_arguments(p)
     p = add(sub, "ack", cmd_ack, "settle messages for this seat, after acting on them")
     p.add_argument("topic")
     p.add_argument("msg_ids", nargs="+")
@@ -1868,8 +2499,10 @@ def build_parser(prog: str = "nostr-mailbox",
     p.add_argument("--disposition", default="handled", choices=DISPOSITIONS)
     p.add_argument("--result-ref")
     p.add_argument("--note")
+    journal(p)
     p = add(sub, "seal", cmd_seal, "close a finished topic (operator)")
     p.add_argument("topic")
+    journal(p)
 
     p = add(sub, "heartbeat", cmd_heartbeat, "send one ephemeral liveness beat")
     seat(p)
@@ -2108,12 +2741,22 @@ def build_parser(prog: str = "nostr-mailbox",
                       "serve the mailbox_* MCP tools over stdio (JSON-RPC 2.0, newline-delimited "
                       "or Content-Length framed), or with --http over Streamable HTTP, "
                       "HTTP+SSE and OpenAPI 3.1"))
+    p = add(sub, "telemetry", cmd_telemetry,
+            "summarize this machine's MCP usage log: calls, latency, errors and byte and "
+            "estimated-token cost by tool, channel and harness")
+    p.add_argument("--path", help="the log to read (default: CROSSWIRE_TELEMETRY_PATH, else "
+                                  "$XDG_STATE_HOME/crosswire/mcp-usage.jsonl, else "
+                                  "~/.local/state/crosswire/mcp-usage.jsonl)")
+    p.add_argument("--since", type=_instant, metavar="ISO8601",
+                   help="only records at or after this date or time (UTC unless it names a "
+                        "zone)")
     return ap
 
 
 def _from_environment(args) -> None:
     """A flag wins; otherwise its environment variable; otherwise the stated default."""
     args.trust = args.trust or os.environ.get(TRUST_ENV)
+    args._identity_explicit = bool(args.identity or os.environ.get(IDENTITY_ENV))
     args.identity = args.identity or os.environ.get(IDENTITY_ENV) or DEFAULT_NAME
     if getattr(args, "name", "") is None:
         args.name = args.identity
@@ -2121,31 +2764,45 @@ def _from_environment(args) -> None:
         args.seat = os.environ.get(SEAT_ENV)
 
 
+# Commands that start without securing the home first (`vault.autosecure`): the hooks'
+# spool read stays silent and touches no key, telemetry reads no home, and `vault` acts
+# on the home itself.
+_NOT_SECURED = frozenset({"cmd_spool", "cmd_telemetry", "cmd_vault_status",
+                          "cmd_vault_migrate"})
+
+
 def main(argv: list[str] | None = None, *, prog: str = "nostr-mailbox") -> int:
     args = build_parser(prog).parse_args(argv)
     _from_environment(args)
     try:
+        if args.func.__name__ not in _NOT_SECURED:
+            said = vault.autosecure(home(args.home))
+            if said:
+                print(f"crosswire: {safe_text(said, single_line=True)}", file=sys.stderr)
         result = args.func(args)
     except PartialBatch as exc:
-        print(json.dumps({
+        print(json.dumps(display({
             "completed": [receipt.to_dict() for receipt in exc.completed],
             "failed": {"id": exc.failed, "error": str(exc.error)},
             "not_attempted": exc.remaining,
             "retry": "run the same command again: a completed id returns its recorded "
-                     "receipt, and nothing is written twice"}, indent=2))
-        print(f"error: {exc}", file=sys.stderr)
+                     "receipt, and nothing is written twice"}), indent=2))
+        print(f"error: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
         return 1
     except NostrError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
         return 1
     except OSError as exc:                  # a file or socket below our own wrappers
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
         return 1
     code = result.pop("_exit", 0) if isinstance(result, dict) else 0
+    text = result.pop("_text", None) if isinstance(result, dict) else None
     if isinstance(result, str):
-        sys.stdout.write(result)
+        sys.stdout.write(safe_text(result))
+    elif text is not None:              # a report for a person (`relay probe`)
+        sys.stdout.write(safe_text(text))
     else:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
+        print(json.dumps(display(result), indent=2, ensure_ascii=False))
     return code
 
 

@@ -17,6 +17,7 @@
     "antigravity"
   ],
   "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "Nostr Mailbox",
     "shortDescription": "Agent mailbox over a private, invite-gated Nostr relay",

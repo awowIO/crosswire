@@ -1,7 +1,15 @@
 # A private campaign relay on one host: the relay, and Caddy in front of it for TLS.
 #
-# Five minutes, on a host with Docker Engine, Compose v2 and OpenSSL. Point a DNS name
-# at the host and open inbound TCP 80 and 443; friends need only outbound 443.
+# Point a DNS name at a host with Docker Engine and Compose v2, and open inbound TCP 80
+# and 443; friends need only outbound 443. One command writes this file beside its
+# Caddyfile, relay.yaml and a 0600 .env with a fresh signing key, starts the stack,
+# waits for both gates, enrolls your key and prints the first single-use join link:
+#
+#   crosswire relay init --host <the DNS name> --dir crosswire-relay --up
+#
+# On Linux, first `sudo install -d -o 65532 -g 65532 crosswire-relay/data` (below).
+# It is safe to run again: nothing it wrote is overwritten without --force, and the
+# signing key in an existing .env never is. By hand, with OpenSSL, instead:
 #
 #   export RELAY_HOST=<the DNS name that points at this host>
 #   umask 077
@@ -19,12 +27,15 @@
 # the key that signs campaign directives stays on the operator's own machine. `data/`
 # holds the event store and the blobs: back it up, and keep it out of Git too.
 #
-# Then enroll your own key and invite a friend (from the repository root):
+# Then enroll your own key and invite a friend (from the directory holding this file):
 #
-#   nostr-mailbox init                          # prints your npub
-#   nostr-mailbox relay add <your npub> --compose deploy/nostr-relay/compose.yaml
-#   nostr-mailbox relay invite --compose deploy/nostr-relay/compose.yaml \
-#       --code-file friend.invite               # one key, one use, seven days
+#   crosswire setup --relay "wss://$RELAY_HOST" --campaign <campaign> \
+#       --compose "$PWD/compose.yaml"           # your key, enrolled on the relay
+#   crosswire invite --admin                    # one key, one use, seven days
+#
+# Check any relay, this one included, without writing to it:
+#
+#   crosswire relay probe "wss://$RELAY_HOST"
 #
 # Sizing: Heavy Multi-Campaign Lab, 50 collaborators + 500 concurrent agent seats. The
 # limits below are an estimate from the private-relay report's traffic model; this

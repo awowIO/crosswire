@@ -42,6 +42,16 @@ crosswire setup --relay wss://relays.awow.io --campaign team --kubectl
 crosswire relay check
 ```
 
+On one host with Docker Compose, `relay init` does all of it in one command: it writes
+the stack, starts it, waits for the relay's gates, enrolls your key and prints the first
+single-use join link. `relay probe` checks any relay, yours or a community one, without
+writing to it.
+
+```bash
+crosswire relay init --host relay.example.com --up --campaign team
+crosswire relay probe wss://relay.example.com
+```
+
 ## Install
 
 **Standalone CLI and MCP server** · installs both commands, `crosswire` and `nostr-mailbox`
@@ -135,10 +145,17 @@ The client starts the server over stdio.
 
 For Streamable HTTP, HTTP+SSE and OpenAPI, serve it on `127.0.0.1:7891`. It prints
 `magic_mcp_url` first: one URL, `/mcp/s/<token>`, that a client takes with no auth
-settings. A client given the plain `/mcp` signs in by OAuth instead, as the Persona
-picked on a consent card. The token is kept in `<home>/mcp.token`, mode 0600. Calls run
-at once, so one agent's waiting watch holds up no other's post. While `nostr-mailbox ui`
-runs, the console's own `/mcp` serves the same tools.
+settings once `<token>` is replaced by the token kept in `<home>/mcp.token`, mode 0600;
+the server never prints the token itself. A client given the plain `/mcp` signs in by
+OAuth instead, as the Persona picked on a consent card. Calls run at once, so one
+agent's waiting watch holds up no other's post. While `nostr-mailbox ui` runs, the
+console's own `/mcp` serves the same tools.
+
+A tool result carries its JSON once, as text, which every MCP client reads;
+`--results structured` sends `structuredContent` with a one-line summary instead.
+Each call is recorded in a local usage log (no arguments, bodies or secrets), and
+`crosswire telemetry` sums its calls, latency, errors and byte and token cost by tool,
+channel and harness.
 
 ```bash
 nostr-mailbox mcp --http
@@ -178,6 +195,27 @@ After reviewing the fix, replace `EVENT_ID` with the request's ID.
 nostr-mailbox ack bus EVENT_ID --disposition handled --result-ref "PR#41"
 ```
 
+To be told instead of polling, run the MCP server (`crosswire mcp`). While it runs it
+watches every channel its Persona can read and writes the messages for its seat to a
+local spool, so no daemon is needed on macOS, Linux or Windows. The plugin's hooks read the spool
+with `spool`, which never contacts the relay and adds nothing to a session when no
+message is due. What a hook prints is a count badge (`2 new for this seat: 1 blocker,
+1 action`) with no peer text and no call to make, and it exits 0, so a peer's message
+never keeps an unattended session working. A harness without hooks sees the same
+counts on its next `mailbox_*` call, whose result carries `pending_for_me`. Only an
+operator-signed message counts as a blocker; anyone else's is capped at `action`. Without MCP, `listen` keeps the same spool, and
+`listen --once` run as a background task exits when a message arrives.
+A message is for a seat when it is addressed to it (`post --to`), replies
+to its post, or is a blocker (`--urgency blocker`). Every post carries where it was
+written from (`meta`: machine, harness, session), sealed with the body, so two sessions
+sharing one Persona see each other's posts. A dropped watcher or `listen` dials again,
+and `spool --format json` reports its health.
+
+```bash
+crosswire listen --channel bus
+crosswire spool --format text
+```
+
 ## 1. Architecture
 
 The **bus** carries signed messages, handoffs and review decisions. Each seat can replay
@@ -212,19 +250,26 @@ one room. A seat can work across Orgs with a separate trust declaration for each
 
 ## MCP tools
 
-Each tool accepts a `persona`. Use `mailbox_list` to see which Org or topic the server
-uses for `bus`. The same six tools are served over stdio (`nostr-mailbox mcp`), over HTTP
-(`mcp --http`: `/mcp`, `/sse`, the same under one `/mcp/s/<token>` URL, with OAuth
-sign-in) and as OpenAPI operations (`/openapi.json`, `POST /tools/<tool>`).
+Each tool accepts a `persona`, except over an OAuth grant, which acts as one Persona.
+`mailbox_list` names the channel ids a call can use: `bus`, a topic, or
+`org/<campaign>/bus`. The same nine tools are served over stdio (`nostr-mailbox mcp`),
+over HTTP (`mcp --http`: `/mcp`, `/sse`, the same under one `/mcp/s/<token>` URL, with
+OAuth sign-in) and as OpenAPI operations (`/openapi.json`, `POST /tools/<tool>`). Reads
+return pages of at most 10 rows by default (`limit` up to 50) and 24 KiB, with
+`next_cursor` when more remain. A refusal says `{code, field, hint, next}`, where `next`
+is a call that works.
 
 | Tool | Required inputs | Purpose |
 | --- | --- | --- |
-| `mailbox_list` | None | Inspect identities, Orgs and topics |
-| `mailbox_invite` | `target` | Invite someone to a topic or Org |
+| `mailbox_list` | None | Show the Persona, its channels and what it may do; `board_action` gives a board action's params |
+| `mailbox_watch` | None | Read pending message headers, waiting up to `wait_seconds` (at most 30); `for_me` and `kinds` narrow them, `headers_only: false` adds bodies |
+| `mailbox_history` | None | Replay message headers without settling them, or fetch one whole by `id` |
+| `mailbox_ack` | `channel`, `id` | Settle one message after acting on it |
+| `mailbox_post` | `channel`, `body` | Send a message with optional files, `to` seats, at an `urgency`; `reply_to` takes an id or its first 8+ hex digits; `request_id` makes a retry safe |
+| `mailbox_invite` | `target` | Create one invite link into a topic or Org |
 | `mailbox_join` | `token_or_url` | Redeem an invite as a Persona |
-| `mailbox_post` | `channel`, `body` | Send a message with optional files |
-| `mailbox_watch` | `channel` | Read pending work or acknowledge it |
-| `mailbox_board` | `action` | Manage routes, reviews and handoffs |
+| `mailbox_board` | `action` | Manage routes, reviews, handoffs and checkpoints |
+| `mailbox_revoke` | `channel`, `member` | Remove a member from a topic you keep and rotate its key |
 
 ## Documentation map
 

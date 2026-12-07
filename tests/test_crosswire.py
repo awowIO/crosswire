@@ -1,10 +1,11 @@
 """Witnesses for crosswire.sh, the public community switchboard: `setup` declares it when
-no relay is named, and the CLI answers to `crosswire` as well as `nostr-mailbox`.
+no relay is named, and the CLI answers to `crosswire` as well as `nostr-mailbox`. And for
+`relay probe`, which tells whether any relay qualifies for Crosswire's private mode.
 
 Nothing is mocked and nothing reaches the network: `setup` with no admin reach writes
-the declaration and contacts no relay. The installer runs as a real process under a
-HOME of its own, and the commands it links run as real processes, as a person's shell
-runs them."""
+the declaration and contacts no relay, and `relay probe` reads LoopbackRelays, real
+relays on loopback sockets. The installer runs as a real process under a HOME of its
+own, and the commands it links run as real processes, as a person's shell runs them."""
 import json
 import os
 import subprocess
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from nostr_mailbox import Trust, cli
+from nostr_mailbox import LoopbackBlossom, LoopbackRelay, Trust, cli
 
 REPO = Path(__file__).resolve().parents[1]
 SYNC = REPO / "scripts/sync_plugin.py"
@@ -25,10 +26,11 @@ PUBLIC = ("wss://crosswire.sh", "crosswire")
 
 
 @pytest.fixture(autouse=True)
-def _no_ambient_profile(monkeypatch):
-    """Each witness names its home; nothing comes from the caller's shell."""
+def _no_ambient_profile(monkeypatch, tmp_path):
+    """Each witness names its home; nothing comes from the caller's shell or real ~/.config."""
     for name in ENV:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NOSTR_MAILBOX_HOME", str(tmp_path / "no-ambient-home"))
 
 
 @pytest.fixture
@@ -115,3 +117,84 @@ def test_the_installer_links_both_names_and_crosswire_runs_the_cli(tmp_path):
     out = json.loads(made.stdout)
     assert (out["relay"], out["campaign"]) == PUBLIC == _declared(out)
     assert Path(out["trust_file"]).parent == mailbox
+
+
+def _probe(capsys, *argv, code: int):
+    status = cli.main(["relay", "probe", *map(str, argv)])
+    out, err = capsys.readouterr()
+    assert status == code, err or out
+    return json.loads(out) if "--json" in argv else (out or err)
+
+
+def _flagged(report: dict, severity: str) -> list[str]:
+    return [f["what"] for f in report["flags"] if f["severity"] == severity]
+
+
+def test_probe_finds_a_private_relay_ready_and_sends_it_nothing(capsys):
+    """The pinned relay's shape: both gates advertised and a challenge on connect. The
+    probe says READY and exits 0, as text for a person and as JSON with --json, and the
+    relay heard not one client message: no AUTH, no REQ, no EVENT."""
+    with LoopbackRelay(member_claims=True) as gated:
+        report = _probe(capsys, gated.url, "--json", code=0)
+        assert report["ready_for_private_mode"] is True
+        assert report["nip11"]["auth_required"] and report["nip11"]["membership_required"]
+        assert report["nip11"]["software"] == "nostr-mailbox loopback relay"
+        assert report["nips"] == {"NIP-42": True, "NIP-43": True, "NIP-29": True,
+                                  "NIP-86": False}
+        assert report["websocket"]["challenge_on_connect"] is True
+        assert report["client_would_use"] == {"page_limit": 1024, "event_cap_bytes": 16_384}
+        assert _flagged(report, "blocker") == _flagged(report, "warning") == []
+        assert _flagged(report, "note") == ["NIP-86 is not in supported_nips"]
+
+        text = _probe(capsys, gated.url, code=0)
+        assert text.startswith(f"{gated.url}: READY for Crosswire private mode\n")
+        for line in ("auth_required                        yes",
+                     "NIP-43 membership and invite claims  advertised",
+                     "NIP-42 AUTH challenge on connect: yes", "Published nothing"):
+            assert line in text, line
+        assert gated.heard == [], "the probe sent the relay nothing at all"
+        assert gated.stored() == [] and gated.subscriptions() == 0
+
+
+def test_probe_names_every_gate_an_open_relay_lacks_and_every_low_limit(capsys):
+    """A public relay: no challenge, no membership, and strfry's limits (max_limit 500,
+    here with a small max_message_length too). Not ready, exit 1, each missing gate a
+    blocker and each low limit a warning saying what the client does about it. A
+    --timeout-seconds after the subcommand bounds the wait for a challenge."""
+    with LoopbackRelay(auth_required=False, membership_required=False, page_cap=500,
+                       max_message_length=8192, supported_nips=(1, 11)) as public:
+        report = _probe(capsys, public.url, "--json", "--timeout-seconds", "0.3", code=1)
+        assert report["ready_for_private_mode"] is False
+        assert _flagged(report, "blocker") == [
+            "auth_required is not advertised", "membership_required is not advertised",
+            "no NIP-42 AUTH challenge on connect"]
+        assert _flagged(report, "warning") == [
+            "NIP-42 is not in supported_nips", "NIP-43 is not in supported_nips",
+            "NIP-29 is not in supported_nips", "max_limit 500 is below 1,024",
+            "max_message_length 8,192 is below 16,394"]
+        assert report["websocket"] == {"challenge_on_connect": False, "waited_seconds": 0.3,
+                                       "heard": [], "closed_by_relay": False}
+        assert report["client_would_use"] == {"page_limit": 500, "event_cap_bytes": 8182}
+        text = _probe(capsys, "--timeout-seconds", "0.3", public.url, code=1)
+        assert text.startswith(f"{public.url}: NOT READY for Crosswire private mode "
+                               "(3 blockers)\n")
+        assert "history is read in pages of 500" in text
+        assert public.heard == []
+
+    status = cli.main(["--timeout-seconds", "0.3", "relay", "probe", "--json",
+                       "ws://127.0.0.1:9"])          # the top-level flag works too
+    unreachable = json.loads(capsys.readouterr().out)
+    assert status == 1 and unreachable["nip11"] is None
+    assert _flagged(unreachable, "blocker") == ["the NIP-11 document cannot be read",
+                                                "no NIP-42 AUTH challenge on connect"]
+    with LoopbackBlossom(lambda _: True) as not_a_relay:
+        report = _probe(capsys, "ws" + not_a_relay.url[4:], "--json", code=1)
+        assert "HTTP 404" in report["nip11_error"] and report["websocket"]["error"]
+
+
+def test_probe_dials_nothing_in_cleartext_unless_told_to(capsys):
+    """ws:// to a host that is not loopback is refused before any socket opens."""
+    said = _probe(capsys, "ws://relay.example.com", code=1)
+    assert "--allow-cleartext" in said and "Nothing was dialled" in said
+    said = _probe(capsys, "https://relay.example.com", code=1)
+    assert "not a ws:// or wss:// URL" in said

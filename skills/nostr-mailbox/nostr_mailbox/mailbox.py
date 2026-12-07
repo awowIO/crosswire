@@ -44,6 +44,7 @@ from .backend import CampaignSession, NostrRelayChannelBackend
 from .blossom import BlossomError, DigestMismatch
 from .event import Event, dumps, now
 from .identity import Signer
+from .output import PEER
 from .pairwise import ENVELOPE, RECEIPT, Opened, Route
 from .profile import MAX_EVENT_BYTES, Kind, ProfileError
 
@@ -343,11 +344,12 @@ class Dropbox:
                  cert: Event | None) -> Event:
         event = pairwise.wrap(kind, self.signer, route, content, created_at=now(self.relay.clock),
                               extra_tags=[["t", self.topic_tag]], seat=seat, cert=cert)
-        size = event.wire_bytes
-        if size > MAX_EVENT_BYTES:
-            raise MailError(f"this mail is {size:,} bytes, {100 * size / MAX_EVENT_BYTES:.0f}% "
-                            f"of the {MAX_EVENT_BYTES:,}-byte event cap; nothing was sent. Put "
-                            "the bulk in an --attach-file")
+        size, cap = event.wire_bytes, self.relay.event_cap(MAX_EVENT_BYTES)
+        if size > cap:
+            raise MailError(f"this mail is {size:,} bytes, {100 * size / cap:.0f}% of the "
+                            f"{cap:,}-byte event cap"
+                            f"{' this relay has room for' if cap < MAX_EVENT_BYTES else ''}; "
+                            "nothing was sent. Put the bulk in an --attach-file")
         self.relay.publish(event)
         return event
 
@@ -409,12 +411,15 @@ class Dropbox:
                 out.setdefault(got["msg_id"], got["disposition"])
         return out
 
-    def items(self) -> list[Item]:
+    def items(self, *, settle: bool = True) -> list[Item]:
         """Every envelope addressed to this key, classified against the ACL as the relay
         holds it now: a box may be asked again long after it last looked (`mail approve`
-        reviews, then waits for a human to type)."""
+        reviews, then waits for a human to type). With `settle` (every command that reads
+        the mail) the claims on this owner's invites are settled first, which publishes
+        grants and records what it saw; `status` passes False and changes nothing."""
         self._acl.clear()
-        self.settle_claims()
+        if settle:
+            self.settle_claims()
         events = self.relay.query_all({"kinds": list(pairwise.MAIL_KINDS), "#p": [self.me],
                                        "#t": [self.topic_tag]})
         local = self._state()
@@ -499,6 +504,7 @@ class Dropbox:
                              "from agents. A human releases it at their own terminal with "
                              f"`nostr-mailbox mail approve {event.id[:12]}`")
         elif item.released:
+            out["authority"] = PEER
             content = item.opened.content
             out["from"].update({"agent": item.opened.label, "harness": item.opened.harness})
             if event.kind == RECEIPT:
@@ -588,8 +594,10 @@ class Dropbox:
         return self.show(released, state["staged"])
 
     def status(self) -> dict:
+        """Counts of the waiting mail. Read-only: nothing is published, settled or
+        written, so a hook may run it as often as it likes."""
         totals = dict.fromkeys(WAITING, 0)
-        for item in self.items():
+        for item in self.items(settle=False):
             if item.state in totals:
                 totals[item.state] += 1
         return {"me": _npub(self.me), **totals}

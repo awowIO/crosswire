@@ -27,6 +27,7 @@ from pathlib import Path
 from . import bech32
 from .backend import CampaignSession
 from .event import NostrError
+from .output import safe_text
 from .profile import DirectiveLedger
 
 SOURCE = "Source: "
@@ -72,7 +73,7 @@ def write_whole(path: str | Path, text: str) -> None:
 def append_line(path: str | Path, line: str) -> None:
     """Append one line in one write, in append mode: no read-modify-write race."""
     with open(path, "a") as fh:
-        fh.write(line + "\n")
+        fh.write(safe_text(line, single_line=True) + "\n")
 
 
 # ------------------------------------------------------------------- directive adoption
@@ -183,6 +184,8 @@ def adopt_directive(session: CampaignSession, event_id: str, *, operator_file: s
     verify = "not run: already adopted" if already else None
     if not already:
         text = directive.text.strip()
+        if safe_text(text) != text:
+            raise BridgeError("directive contains controls unsafe to adopt verbatim")
         body = f"{SOURCE}{source}\n\n{text}"
         for line in body.splitlines():          # checked BEFORE the append-only write
             if line.startswith("## ") or ENTRY.fullmatch(line):
@@ -214,7 +217,7 @@ def deliver_handoff(text: str, first_line: str, *, out: str | Path,
     """Replace `out`, whole, with a rendered handoff packet, and post one DISPATCH line
     naming it to `wake_file` when one is given."""
     path = Path(out)
-    write_whole(path, text)
+    write_whole(path, safe_text(text))
     wake = None
     if wake_file:
         wake = (f"DISPATCH {_stamp(now)} inbox: {path.name} — "

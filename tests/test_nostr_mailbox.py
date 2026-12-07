@@ -98,6 +98,7 @@ from nostr_mailbox import (
 )
 from nostr_mailbox import keyring as keyrings
 from nostr_mailbox import relay as relay_client
+from nostr_mailbox._files import write_private
 from nostr_mailbox.event import dumps, event_id, serialize, sign_with_secret, unsigned
 from nostr_mailbox.groups import Topic
 from nostr_mailbox.identity import MAX_REQUEST_BYTES, accept_signed
@@ -190,9 +191,9 @@ def run(tmp_path, capsys, monkeypatch):
 def _enroll(run, relay, tmp_path, *names, operator="operator", extra="") -> dict:
     """Fresh keys for `names`, a trust file naming `operator`, all enrolled on the relay."""
     made = {name: run("init", identity=name) for name in names}
-    (tmp_path / "trust.toml").write_text(
+    write_private(tmp_path / "trust.toml", (    # 0600: `Trust.load` reads no looser one
         f'schema = "cf.transport/1"\nrelay = "{relay.url}"\ncampaign = "camp"\n'
-        f'operator_pubkeys = ["{made[operator]["npub"]}"]\n{extra}')
+        f'operator_pubkeys = ["{made[operator]["npub"]}"]\n{extra}'))
     for one in made.values():
         relay.add_member(one["pubkey"])
     return made
@@ -690,6 +691,121 @@ def test_history_pages_in_bounded_requests_and_reports_a_second_it_cannot_cross(
         box.watch(BUS, "seat-1", wait_s=0)
     monkeypatch.setattr(relay_client, "PAGE_LIMIT", 1024)
     assert len(list(box.history(BUS))) == 13
+
+
+def _capped(clock, **switches):
+    """A relay of its own with `switches`, both test keys enrolled, and a trust for it."""
+    capped = LoopbackRelay(clock=clock, **switches).start()
+    capped.add_member(OPERATOR.pubkey)
+    capped.add_member(SEAT.pubkey)
+    return capped, Trust(relay=capped.url, campaign="camp",
+                         operator_pubkeys=frozenset({OPERATOR.pubkey}))
+
+
+def test_history_is_paged_at_the_max_limit_the_relay_advertises(clock, monkeypatch):
+    """strfry and pyramid advertise and serve max_limit 500. Asked for 1024, such a relay
+    hands back 500 and the client cannot tell a full page from the last one; here the
+    same relay at a ceiling of 5. Asked for no more than it serves, every page is read
+    whole, and a second that fills a page raises instead of losing its tail."""
+    assert relay_client.page_limit_for(None) == relay_client.PAGE_LIMIT == 1024
+    assert relay_client.page_limit_for(500) == 500
+    assert relay_client.page_limit_for(loopback.MAX_LIMIT) == relay_client.PAGE_LIMIT
+    with pytest.raises(RelayProtocolError, match="max_limit 0"):
+        relay_client.page_limit_for(0)
+    capped, trust = _capped(clock, page_cap=5)
+    try:
+        with CampaignSession(trust, OPERATOR, timeout_s=WAIT, clock=clock) as operator, \
+                CampaignSession(trust, SEAT, timeout_s=WAIT, clock=clock) as seat:
+            sender, box = NostrRelayChannelBackend(operator), NostrRelayChannelBackend(seat)
+            posted = [sender.post(BUS, Message(body=f"m{n}"), key=f"k{n}").id
+                      for n in range(12)]
+            assert seat.relay.page_limit == 5, "the relay's max_limit, not PAGE_LIMIT"
+            assert [m.id for m in box.history(BUS)] == posted, "pages of five, nothing lost"
+
+            burst = clock.t + 1                 # then a crowd inside one second
+            with CampaignSession(trust, OPERATOR, timeout_s=WAIT,
+                                 clock=lambda: burst) as crowd_session:
+                crowd = NostrRelayChannelBackend(crowd_session)
+                same = sorted(crowd._publish(BUS, Message(body=f"b{n}"), f"b{n}").id
+                              for n in range(4))
+                clock.t = burst + 1
+                assert [m.id for m in box.history(BUS)] == posted + same, \
+                    "four in one second fit a page of five"
+                same.append(crowd._publish(BUS, Message(body="b4"), "b4").id)
+                with pytest.raises(HistoryTruncated,
+                                   match="pages of 5: its advertised max_limit"):
+                    list(box.history(BUS))      # five fill the page: more may lie past it
+                same.append(crowd._publish(BUS, Message(body="b5"), "b5").id)
+            with pytest.raises(HistoryTruncated, match="inside the single second"):
+                list(box.history(BUS))          # and six, where one really is past it
+
+            # The control: the client this replaced asked for PAGE_LIMIT whatever the
+            # relay advertised. From the same relay, with six events in that second, it
+            # returned a history one event short, without a word.
+            monkeypatch.setattr(relay_client, "page_limit_for",
+                                lambda max_limit: relay_client.PAGE_LIMIT)
+            silent = [m.id for m in box.history(BUS)]
+            assert len(silent) == len(posted + same) - 1 and set(silent) < set(posted + same)
+    finally:
+        capped.stop()
+
+
+def test_an_event_the_relays_max_message_length_cannot_carry_is_never_sent(clock):
+    """A relay advertising max_message_length 4096 has room for 4086-byte events once
+    `["EVENT", …]` is counted. A bigger post is refused with the numbers before it is
+    sent, the socket stays good for the next one, and the raw client refuses it too, for
+    the writers (mail, keyrings, topics) that publish without the campaign envelope."""
+    capped, trust = _capped(clock, max_message_length=4096)
+    try:
+        with CampaignSession(trust, OPERATOR, timeout_s=WAIT, clock=clock) as operator:
+            assert len('["EVENT",]') == relay_client.EVENT_ENVELOPE_BYTES
+            assert operator.event_cap == 4096 - relay_client.EVENT_ENVELOPE_BYTES == 4086
+            box = NostrRelayChannelBackend(operator)
+            with pytest.raises(EventTooLarge, match=r"of the 4,086 bytes .* advertises "
+                                                    r"max_message_length 4,096"):
+                box.post(BUS, Message(body="x" * 6000), key="big")
+            assert capped.stored() == [] and "EVENT" not in capped.heard, "nothing was sent"
+            kept = box.post(BUS, Message(body="small"), key="small")
+            assert [event.id for event in capped.stored()] == [kept.id]
+
+            big = operator.sign_record(Kind.MESSAGE, "message",
+                                       Message(body="y" * 6000).to_payload("raw"), topic=BUS)
+            with pytest.raises(relay_client.EventTooLargeForRelay,
+                               match="max_message_length 4,096.* nothing was sent"):
+                operator.relay.publish(big)
+            assert capped.heard.count("EVENT") == 1
+            # The control: sent regardless, the relay drops the connection mid-frame.
+            operator.relay._send(["EVENT", big.to_dict()])
+            with pytest.raises(NostrError):
+                operator.relay._await_ok(big.id, "the oversized event")
+        with CampaignSession(trust, OPERATOR, timeout_s=WAIT, clock=clock) as roomy:
+            assert NostrRelayChannelBackend(roomy).post(
+                BUS, Message(body="z" * 3000), key="fits").accepted, "3000 still fits"
+    finally:
+        capped.stop()
+
+
+def test_a_relay_whose_limits_cannot_be_read_is_not_paged_or_written_to(clock):
+    """A relay that authenticates the socket but will not serve its NIP-11 document:
+    its max_limit and max_message_length are unknown, and neither is guessed."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def relay_without_nip11() -> None:
+        sock = ws.accept(listener.accept()[0]).ws          # the WebSocket comes first
+        sock.send_text(dumps(["AUTH", "c" * 32]))
+        proof = json.loads(sock.recv_text(None))[1]
+        sock.send_text(dumps(["OK", proof["id"], True, ""]))
+        http = listener.accept()[0]                         # then the NIP-11 read
+        ws.accept(http)
+        loopback._respond(http, 404, reason="not served here")
+        http.close()
+
+    threading.Thread(target=relay_without_nip11, daemon=True).start()
+    with RelayClient(f"ws://127.0.0.1:{listener.getsockname()[1]}", SEAT,
+                     timeout_s=WAIT, clock=clock) as client, \
+            pytest.raises(RelayError, match="HTTP 404.*not guessed: nothing was read"):
+        client.query_all({"kinds": [1]})
+    listener.close()
 
 
 # ============================================== storage lifecycles: anti-bloat
@@ -1636,7 +1752,9 @@ def test_group_scoped_campaigns_tag_filter_and_address_by_group(relay, connect):
     assert stored[receipt.id].values("h") == ["g_7d2f"]
     assert [m.body for m in NostrRelayChannelBackend(scoped).history(BUS)] == ["grouped"]
     assert [m.body for m in NostrRelayChannelBackend(plain).history(BUS)] == ["ungrouped"]
-    assert len(plain.rejected) == 1 and "group tag" in plain.rejected[0][1]
+    # on the ungrouped root a topic's record is skipped and counted, not a rejection
+    assert plain.rejected == [] and plain.skipped_grouped == {receipt.id}
+    assert scoped.skipped_grouped == set(), "a group's reader asks for its group alone"
     # the same seat name in the group and outside it is two slots, not one
     digest = hashlib.sha256(b"x").hexdigest()
     plain.put_checkpoint(Checkpoint(seat="seat-1", seq=7, sha256=digest))
@@ -1649,9 +1767,10 @@ def test_group_scoped_campaigns_tag_filter_and_address_by_group(relay, connect):
 # ================================================================ trust roster
 def test_trust_is_declared_never_defaulted(tmp_path):
     path = tmp_path / "nostr.toml"
-    path.write_text(f'schema = "cf.transport/1"\nrelay = "wss://relay.campaign.example"\n'
-                    f'campaign = "camp"\noperator_pubkeys = ["{NIP19_NPUB}"]\n'
-                    f'lead_pubkeys = ["{SEAT.pubkey}"]\nreviewer_pubkeys = ["{FRIEND.pubkey}"]\n')
+    write_private(path, f'schema = "cf.transport/1"\nrelay = "wss://relay.campaign.example"\n'
+                        f'campaign = "camp"\noperator_pubkeys = ["{NIP19_NPUB}"]\n'
+                        f'lead_pubkeys = ["{SEAT.pubkey}"]\n'
+                        f'reviewer_pubkeys = ["{FRIEND.pubkey}"]\n')
     trust = Trust.load(path)
     assert trust.operator_pubkeys == {NIP19_PUBKEY}
     assert trust.leads == {NIP19_PUBKEY, SEAT.pubkey}, "an operator always may; a lead also may"
@@ -1691,7 +1810,7 @@ def test_trust_is_declared_never_defaulted(tmp_path):
         with pytest.raises(ProfileError, match=why):
             Trust.from_mapping(bad)
     quoted = tmp_path / "quoted.toml"
-    quoted.write_text(path.read_text() + 'allow_cleartext = "false"\n')
+    write_private(quoted, path.read_text() + 'allow_cleartext = "false"\n')
     with pytest.raises(ProfileError, match=r"quoted.toml: allow_cleartext must be true or false"):
         Trust.load(quoted)
     with pytest.raises(ProfileError, match="no transport declaration"):
@@ -1894,9 +2013,9 @@ def test_the_cli_walks_a_friend_from_a_fresh_key_to_a_first_message(relay, run, 
     friend = run("init", identity="friend")
     assert friend["created"] and friend["signer"] == "local" and "nsec" not in json.dumps(friend)
     assert run("id", identity="friend")["npub"] == friend["npub"]
-    (tmp_path / "trust.toml").write_text(
+    write_private(tmp_path / "trust.toml", (
         f'schema = "cf.transport/1"\nrelay = "{relay.url}"\ncampaign = "camp"\n'
-        f'operator_pubkeys = ["{operator["npub"]}"]\n')
+        f'operator_pubkeys = ["{operator["npub"]}"]\n'))
     relay.add_member(operator["pubkey"])
 
     stranger = run("relay", "check", identity="friend", code=1)
@@ -2551,7 +2670,7 @@ def _people(run, tmp_path, relay, *names, operator: str) -> dict:
     text = (f'schema = "cf.transport/1"\nrelay = "{relay.url}"\ncampaign = "camp"\n'
             f'operator_pubkeys = ["{made[operator]["npub"]}"]\ncampaign_key = "{"5a" * 32}"\n')
     for name in names:
-        (tmp_path / name / "nostr.toml").write_text(text)
+        write_private(tmp_path / name / "nostr.toml", text)
     return made
 
 

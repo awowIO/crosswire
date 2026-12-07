@@ -23,10 +23,26 @@ def main(argv=None) -> int:
         raise SystemExit(f"nostr-mailbox expects its package beside this script: "
                          f"{SKILL_DIR / 'nostr_mailbox'} is missing")
     sys.path.insert(0, str(SKILL_DIR))
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["spool"]:
+        return _spool(args[1:])
     from nostr_mailbox import cli
     # the name it was run by: `nostr-mailbox` or `crosswire` (the two links
     # scripts/sync_plugin.py --install makes to this file), or this file's own
     return cli.main(argv, prog=Path(sys.argv[0]).name or "nostr_mailbox.py")
+
+
+def _spool(argv) -> int:
+    """`spool` reads one local file, and a harness hook runs it after every tool call:
+    the package is entered without its `__init__`, so only `spool` and the three small
+    modules it imports load, not the relay, crypto and MCP code the other commands
+    need. Root flags before `spool` take the ordinary path, with the same result."""
+    import types
+    package = types.ModuleType("nostr_mailbox")
+    package.__path__ = [str(SKILL_DIR / "nostr_mailbox")]
+    sys.modules["nostr_mailbox"] = package
+    from nostr_mailbox import spool
+    return spool.main(argv, prog=f"{Path(sys.argv[0]).name or 'nostr_mailbox.py'} spool")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,8 @@
 Every person and every agent seat has its own key. An identity file names the public
 key and says where signing happens:
 
-- `local`   — the secret sits in the file (mode 0600, refused at any wider mode);
+- `local`   — the secret sits in the file (mode 0600, refused at any wider mode), sealed
+              under the home's OS-held key when the home declares a vault (`vault`);
 - `command` — a program reads the unsigned event on stdin and writes the signed one on
               stdout (a keychain helper, `ncli id sign … -e - -o -`);
 - `socket`  — a Unix socket answers one JSON line per request (`SignerServer` below is
@@ -13,10 +14,15 @@ key and says where signing happens:
 machine runs the signer, mounts the socket into the container, and `SignerServer`
 signs only the kinds the seat's role needs. Whatever an out-of-process signer returns
 is verified before it is used: the right key, a valid signature, and the very event it
-was asked to sign."""
+was asked to sign.
+
+Beside its key a seat keeps what it says of itself (`seats/`, below): the display name
+its posts carry as `owner`, and the handle a session took as `agent`. Neither is a
+secret, and neither ever touches a key file."""
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -28,14 +34,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from . import bech32, nip44, secp256k1
+from . import bech32, nip44, origin, secp256k1, vault
 from ._files import PRIVATE as _PRIVATE
-from ._files import PRIVATE_DIR as _PRIVATE_DIR
-from ._files import write_private
+from ._files import make_private_dirs, require_private_dirs, write_private
 from ._serve import Listener
 from .event import DEFAULT_WAIT_S, Event, NostrError, dumps, sign_with_secret, verify_event
 
 SCHEMA = "cf.identity/1"
+SEAT_SCHEMA = "cf.seat/1"
+SEATS = "seats"
 HOME_ENV = "NOSTR_MAILBOX_HOME"
 DEFAULT_HOME = "~/.config/nostr-mailbox"
 DEFAULT_NAME = "default"
@@ -294,7 +301,7 @@ class SignerServer:
                 conn.close()
 
     def start(self) -> SignerServer:
-        self.path.parent.mkdir(mode=_PRIVATE_DIR, parents=True, exist_ok=True)
+        make_private_dirs(self.path.parent)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         previous = os.umask(0o777 & ~_PRIVATE)       # the socket is born 0600
         try:
@@ -403,10 +410,16 @@ def create_identity(name: str = DEFAULT_NAME, *, base: str | Path | None = None,
         pub = secp256k1.pubkey_gen(secret).hex()
     body = {"schema": SCHEMA, "name": name, "pubkey": pub,
             "npub": bech32.encode(bech32.NPUB, bytes.fromhex(pub)), "signer": spec}
+    root = path.parent.parent
+    require_private_dirs(root, path.parent)
+    # A home's first identity declares how the home keeps its keys: sealed under an
+    # OS-held key, or plaintext when CROSSWIRE_SECRET_STORE=plaintext says so.
+    vault.prepare(root)
     # Whole or absent, and never over an existing key: `exclusive` publishes the file
     # under its real name with a hard link, which fails if that name is already taken.
     try:
-        write_private(path, json.dumps(body, indent=2) + "\n", exclusive=True)
+        vault.write_text(path, root, "identity", json.dumps(body, indent=2) + "\n",
+                         exclusive=True)
     except FileExistsError as exc:
         raise IdentityError(
             f"{path} already exists; refusing to overwrite a key. Pick another --name, "
@@ -418,6 +431,7 @@ def create_identity(name: str = DEFAULT_NAME, *, base: str | Path | None = None,
 
 def load_identity(name: str = DEFAULT_NAME, *, base: str | Path | None = None) -> Identity:
     path = _identity_path(name, base)
+    require_private_dirs(path.parent.parent, path.parent)
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except FileNotFoundError as exc:
@@ -426,7 +440,7 @@ def load_identity(name: str = DEFAULT_NAME, *, base: str | Path | None = None) -
         raise IdentityError(f"{path} is mode {mode:04o}; a key file must be 0600 "
                             f"(chmod 600 {path})")
     try:
-        body = json.loads(path.read_text())
+        body = json.loads(vault.read_text(path, path.parent.parent, "identity"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise IdentityError(f"{path} is not JSON: {exc}") from exc
     if not isinstance(body, dict) or body.get("schema") != SCHEMA:
@@ -448,3 +462,97 @@ def load_identity(name: str = DEFAULT_NAME, *, base: str | Path | None = None) -
     except bech32.Bech32Error as exc:
         raise IdentityError(f"{path} records an unusable public key: {exc}") from exc
     return Identity(name=name, pubkey=pubkey, path=path, signer_spec=spec)
+
+
+# ------------------------------------------------------- what a seat says of itself
+# `<home>/seats/<identity>.json` holds the seat's display name, and
+# `<home>/seats/<identity>/<sha256 of the session id>.json` the handle one session took.
+# They are files of their own, 0600 like the rest of the home: a key file is written
+# once and never again, least of all to change a label, and a home another program lays
+# out (crosswire-gateway's) keeps the identity files it wrote, byte for byte. A session's
+# file is named by a digest because a session id is whatever its harness made it, and
+# is written by that session alone, whole (`write_private`), so sessions need no lock.
+_UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _seat_file(name: str, base: str | Path | None, session: str | None = None) -> Path:
+    if not _SLUG.fullmatch(name):
+        raise IdentityError(f"identity name {name!r} must match {_SLUG.pattern}")
+    seats = home(base) / SEATS
+    if session is None:
+        return seats / f"{name}.json"
+    return seats / name / f"{hashlib.sha256(session.encode()).hexdigest()}.json"
+
+
+def _label(value, what: str) -> str:
+    """A name as a post's `meta` will carry it, or `IdentityError`: refused here, when
+    it is saved, so that no saved name can stop a post later."""
+    if not isinstance(value, str) or not value.strip():
+        raise IdentityError(f"{what} is empty")
+    value = value.strip()
+    if _UNPRINTABLE.search(value):
+        raise IdentityError(f"{what} is one line of text, without control characters")
+    if len(value) > origin.META_MAX_CHARS:
+        raise IdentityError(f"{what} is {len(value)} characters, "
+                            f"{100 * len(value) / origin.META_MAX_CHARS:.0f}% of the "
+                            f"{origin.META_MAX_CHARS} a post's meta carries")
+    return value
+
+
+def _seat_said(path: Path, key: str) -> str | None:
+    """What a seat file says under `key`: None when there is no file or it says
+    nothing there. A file that is there and is not a seat file is an error, said with
+    its path: a name is never quietly lost."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise IdentityError(f"cannot read the seat file {path}: {exc}") from exc
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise IdentityError(f"{path} is not JSON: {exc}") from exc
+    if not isinstance(body, dict) or body.get("schema") != SEAT_SCHEMA:
+        raise IdentityError(f"{path} is not a {SEAT_SCHEMA} seat file")
+    return None if body.get(key) is None else _label(body[key], f"{path}: {key}")
+
+
+def _save_seat(path: Path, body: dict) -> Path:
+    try:
+        write_private(path, json.dumps({"schema": SEAT_SCHEMA, **body}, indent=2,
+                                       ensure_ascii=False) + "\n")
+    except OSError as exc:
+        raise IdentityError(f"cannot write the seat file {path}: {exc}") from exc
+    return path
+
+
+def display_name(name: str = DEFAULT_NAME, *, base: str | Path | None = None) -> str | None:
+    """The display name saved on seat `name`: what its posts carry as `owner`. None
+    when none was saved."""
+    return _seat_said(_seat_file(name, base), "display_name")
+
+
+def save_display_name(name: str, value: str | None, *,
+                      base: str | Path | None = None) -> Path:
+    """Save seat `name`'s display name; None or blank saves that it has none."""
+    said = None if value is None or not value.strip() else _label(value, "a display name")
+    return _save_seat(_seat_file(name, base), {} if said is None else {"display_name": said})
+
+
+def session_agent(name: str, session: str, *, base: str | Path | None = None) -> str | None:
+    """The handle `session` took as seat `name`: what its posts carry as `agent`. None
+    when it took none."""
+    return _seat_said(_seat_file(name, base, session), "agent")
+
+
+def save_session_agent(name: str, session: str, handle: str | None, *,
+                       base: str | Path | None = None) -> Path:
+    """Keep `handle` as `session`'s own for seat `name`: every later post of that
+    session carries it, from whichever process (the CLI, an MCP server started again).
+    None or blank saves that it took none."""
+    if not isinstance(session, str) or not session.strip():
+        raise IdentityError("a handle is kept for a session, and this caller names none")
+    said = None if handle is None or not handle.strip() else _label(handle, "an agent handle")
+    return _save_seat(_seat_file(name, base, session),
+                      {"session_id": session, **({} if said is None else {"agent": said})})

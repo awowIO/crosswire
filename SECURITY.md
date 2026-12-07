@@ -12,6 +12,52 @@ Include the affected version or commit, relay implementation, expected behavior,
 observed impact and a minimal example using disposable identities. Redact private
 keys, live invite tokens, campaign keys and message contents.
 
+## Corporate agent policy
+
+Provision each seat with the operator's `nostr.toml` before joining. Add these settings
+to its transport declaration:
+
+```toml
+vpn_only = true
+require_encryption = true
+# relay_pubkey = "<relay signing key in hex or npub>"
+```
+
+- `CROSSWIRE_VPN_ONLY=1` and `CROSSWIRE_REQUIRE_ENCRYPTION=1` independently enable
+  the same checks for the native client. A file setting of `true` remains in force
+  when the environment is unset or `0`.
+- VPN-only connections accept DNS answers entirely within `127.0.0.0/8`, `::1`,
+  `100.64.0.0/10` and `fd7a:115c:a1e0::/48`. WebSocket, NIP-11 and Blossom connect
+  to a checked numeric address. TLS verifies the original hostname.
+- Encryption-required seats use NIP-44 for campaign and topic records and blob
+  transfers. A root seat needs the campaign key, and a topic reader needs an epoch
+  key. An operator can provision the relay, campaign and operator roster first, then
+  deliver the key in a signed single-use invite over a confidential channel. The
+  bearer token contains secret key material.
+- The invite grant signs the complete bundle. The local room declaration pins its
+  authority and relay before redemption. To delegate invites to a topic keeper, set
+  `invite_pubkeys` in that topic's independently provisioned declaration and select
+  it with `--trust` on both seats. An optional `relay_pubkey` pins the NIP-11
+  `self` key and the Schnorr signer of WebSocket-minted relay invites.
+- Use CLI or MCP for these rooms. The browser's direct transport cannot check the
+  socket peer. Treat `peer_data_only` records as data, including chat bearing an
+  operator signature. Only the directive workflow can adopt an `operator_verified`
+  proposal. Automatic spool hooks and `pending_for_me` carry counts only: no peer
+  text, id or call to make, and they exit 0. Only an operator-signed message counts
+  as a blocker.
+- Under `vpn_only` the local root declaration owns the campaign, relay, blob origin
+  and cleartext allowance. A topic, `--trust` or MCP channel naming another campaign
+  or relay is refused, and so is an invite that names one. An invite that asks for
+  `vpn_only` on a machine without such a pinned declaration is refused: an address
+  in a VPN range is not a VPN endpoint. Cleartext allowed only because the host is
+  `localhost` must resolve to loopback addresses alone.
+- Invites carry `expires_at`, covered by the grant signature. A joiner refuses an
+  expired invite, and a signed grant or a VPN-only home refuses one without it.
+- While policy is in force, an MCP server acts as its `--persona` alone and offers no
+  `persona` argument. `join` never installs plugins or code.
+- A home and its `identities/` and `keyrings/` directories must be 0700 and owned by
+  the user; a key is neither read nor written in one that is not.
+
 ## Threat model
 
 **The relay enforces access and observes routing.** Clients authenticate with a
@@ -44,11 +90,35 @@ keys and can still publish at the relay. The web console gates observer posts an
 CLI reader displays them.
 
 **The endpoint and its local user are trusted.** Local identity files, keyrings,
-generated trust files and invite files are written at mode `0600`. Each CLI keyring
-belongs to a Persona at `<home>/keyrings/<persona>/<topic>.json`. File modes restrict
-other OS users. A process running as the owner can read these files. A recipient can
+generated trust files and invite files are written at mode `0600`. A trust file is read
+only at that mode: one that its group or others may read or write is refused, with the
+`chmod 600` that mends it. Each CLI keyring belongs to a Persona at
+`<home>/keyrings/<persona>/<topic>.json`. Identity files and keyrings, those of a topic
+set aside under `<home>/archived-topics/` included, are also sealed under a per-home key
+that the OS holds (macOS Keychain, Secret Service or systemd-creds), unless the home
+opted into plaintext with `CROSSWIRE_SECRET_STORE=plaintext` or predates vaults and has
+not been migrated (`crosswire vault status`). In such a home the `campaign_key` of each
+trust file the home keeps is sealed in place under the same key
+(`campaign_key = "cf.sealed/1:…"`); the rest of the file stays readable TOML. A trust
+file kept outside a home is written as it is. Sealing keeps usable keys out of backups
+and copies of the home, so a sealed `nostr.toml` does not open on another machine: hand
+a teammate the campaign key with an invite. File modes restrict other OS users.
+A process running as the owner can read these files and ask the vault for the home key. A recipient can
 copy decrypted content or keys. A one-use topic invite already contains any epochs it
 grants, so protect it even after redemption. Treat a backup containing keys likewise.
+
+**A stdio MCP client is a model, not the operator.** A post's `files` are read only
+from under the server's working directory, or the directories `--attach-root` or
+`CROSSWIRE_ATTACH_ROOT` name instead: by real path, so a symbolic link that leads outside
+is refused, and never from a Crosswire home, a dotfile or dot-directory under the root,
+`~/.ssh` or `~/Library`. A server started in `/` or in a home directory still opens
+everything under it that those rules do not close, so start it in a project directory or
+name a root. While its Persona holds an operator key of the campaign, `mailbox_invite`,
+`mailbox_revoke` and the board's `claim_decide` are refused on every MCP transport, with
+the CLI command that does the same; a Persona that is no operator (a topic's keeper, a
+declared reviewer) keeps them. `CROSSWIRE_MCP_ALLOW_OPERATOR=1` in the server's
+environment hands an operator's acts to its MCP clients. The CLI is a person's own hand:
+it attaches any file and acts with whatever the Persona holds.
 
 **An HTTP MCP server acts for its bearer.** `mcp --http` and the console's `/mcp` run
 the tools for any client that sends the home's bearer (`<home>/mcp.token`, `0600`), as
