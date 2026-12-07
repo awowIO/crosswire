@@ -2210,6 +2210,8 @@ def _browser(tmp_path, page_url, *, read_clipboard=False):
                         answer = json.loads(sock.recv_text(time.monotonic() + WAIT))
                         if answer.get("id") == 1:
                             break
+                    if "error" in answer:
+                        raise RuntimeError(answer["error"].get("message", str(answer["error"])))
                     return answer["result"]
 
                 if read_clipboard:
@@ -2223,8 +2225,14 @@ def _browser(tmp_path, page_url, *, read_clipboard=False):
                 command("Page.setDownloadBehavior", {"behavior": "allow",
                                                      "downloadPath": str(tmp_path)})
                 def evaluate(js):
-                    result = command("Runtime.evaluate", {"expression": js, "returnByValue": True,
-                                                          "userGesture": True})
+                    try:
+                        result = command("Runtime.evaluate", {"expression": js,
+                                                              "returnByValue": True,
+                                                              "userGesture": True})
+                    except RuntimeError as exc:
+                        if "Execution context was destroyed" in str(exc):
+                            return None
+                        raise
                     assert "exceptionDetails" not in result, result.get("exceptionDetails")
                     return result["result"].get("value")
                 _until(lambda: evaluate("!!document.querySelector('[data-act=chapter]')"))
