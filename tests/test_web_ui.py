@@ -48,6 +48,7 @@ from nostr_mailbox import (
     bech32,
     blossom,
     cli,
+    giftwrap,
     loopback,
     mcp,
     nip44,
@@ -61,7 +62,12 @@ from nostr_mailbox import (
 from nostr_mailbox import event as event_mod
 from nostr_mailbox import relay as relay_mod
 from nostr_mailbox.event import dumps, sign_with_secret, unsigned, verify_event
-from nostr_mailbox.identity import create_identity, load_identity
+from nostr_mailbox.identity import (
+    AUTH_KIND,
+    BLOSSOM_AUTH_KIND,
+    create_identity,
+    load_identity,
+)
 from nostr_mailbox.keyring import KeyRing
 from nostr_mailbox.profile import (
     MAX_EVENT_BYTES,
@@ -262,12 +268,10 @@ def test_the_page_is_one_self_contained_full_width_html_file():
                    "<title>nostr-mailbox · Web Console</title>", "<body>", "</html>",
                    ui.CONSOLE_SLOT,
                    'href="https://github.com/awowIO/crosswire"',
-                   '<link rel="icon" href="data:image/svg+xml,',
-                   'https://newsletter.awow.io/v1/subscribe'):
+                   '<link rel="icon" href="data:image/svg+xml,'):
         assert needed in page, needed
     assert set(re.findall(r"(?:https?|wss?)://[a-z0-9./_-]+", page, re.I)) == {
         "https://github.com/awowIO/crosswire", "https://github.com/awowIO/nostr-relay-deploy",
-        "https://newsletter.awow.io/v1/subscribe", "https://docs.awow.io",
         "https://crosswire.sh", "https://crosswire.sh/join/", "wss://crosswire.sh",
         "https://github.com/awowIO/nostr-relay-deploy.git", "wss://internal-relay",
         "wss://relay.example.com"}
@@ -326,9 +330,10 @@ def test_readme_and_console_maps_share_the_same_artwork():
     assert "var(--" in fig[0] and not re.search(r'(?:fill|stroke)="#', fig[0])
 
 
-def test_the_page_links_its_repository_and_uses_origin_bound_invite_requests():
-    """Public origins subscribe with their own key. Local consoles point to the public
-    site. Submitting to the live service would email a real confirmation."""
+def test_the_page_links_its_repository_and_sends_an_invite_request_to_no_service():
+    """An invite is asked of whoever runs the relay, or on the public switchboard's own
+    site. The page says so and links there: it holds no form that posts a visitor's
+    address anywhere, and no key of a hosted service."""
     page = PAGE.read_text()
     header = re.search(r'<header class="top page">.*?</header>', page, re.S).group(0)
     assert 'href="https://github.com/awowIO/crosswire"' in header
@@ -336,26 +341,16 @@ def test_the_page_links_its_repository_and_uses_origin_bound_invite_requests():
     assert '<nav class="tabs chapters"' in header
     footer = re.search(r'<footer class="foot page">.*?</footer>', page, re.S).group(0)
     assert '<a href="https://github.com/awowIO/crosswire"' in footer
-    assert "maywe.email" not in page
     assert "<h2>Open your room</h2>" in page
     assert "<h2>Request an invite</h2>" in page
     assert page.count('placeholder="Paste your invite link or code"') == 2
-    card = re.search(r"function mayweInviteCard\(\) \{.*?\n  \}\n", page, re.S).group(0)
-    for needed in ('<form data-form="maywe-invite"', 'name="email" type="email" required',
-                   'name="note" maxlength="500"', 'name="website" tabindex="-1"',
-                   'role="status"', "Request invite"):
-        assert needed in card, needed
-    keys = re.search(r"const MAYWE_KEYS = Object\.freeze\(\{(.*?)\}\);", page, re.S).group(1)
-    assert re.findall(r"'([^']+)': '([^']+)'", keys) == [
-        ("https://crosswire.sh", "pk_G-LEI15eUfTnYhGyV2hMHvRsxMsJwkM4r-wgj3jS2jI"),
-        ("https://docs.awow.io", "pk_6ZNZP0jBeKTpu22jfUQfQ6Dhcu6faq7iSzeEJsMMy78")]
-    send = re.search(r"async 'maywe-invite'\(f, el\) \{.*?\n    \},\n", page, re.S).group(0)
-    for needed in ("new URLSearchParams({ key, email, source: 'crosswire:invite-request', "
-                   "website: f.website || '' })",
-                   "body.set('details', JSON.stringify({ use_case: note }))",
-                   "fetch(MAYWE_SUBSCRIBE_URL, { method: 'POST', body })",
-                   "S.mayweSent = email"):
-        assert needed in send, needed
+    card = re.search(r"function requestInviteCard\(\) \{.*?\n  \}\n", page, re.S).group(0)
+    assert '<a href="https://crosswire.sh">crosswire.sh</a>' in card
+    assert "<form" not in card and "<input" not in card and "${" not in card
+    assert page.count("${requestInviteCard()}") == 1
+    assert not re.search(r"maywe|newsletter|\bpk_[\w-]{16,}", page, re.I)
+    # every request the page makes goes to its own console or to the relay it was given
+    assert re.findall(r"fetch\(\s*['\"`]https?:", page) == []
 
 
 @needs_node
@@ -565,7 +560,8 @@ def test_the_engine_writes_records_keys_and_files_the_way_the_cli_does(node, rel
         assert got["kinds"][kind.name] == int(kind), kind
     assert (got["kinds"]["AUTH"], got["kinds"]["BLOSSOM_AUTH"], got["kinds"]["INVITE_CLAIM"],
             got["kinds"]["KEYRING"], got["kinds"]["GIFT_WRAP"]) == (
-        ui.AUTH_KIND, ui.BLOSSOM_AUTH_KIND, ui.INVITE_CLAIM_KIND, ui.KEYRING_KIND, ui.GIFT_WRAP)
+        AUTH_KIND, BLOSSOM_AUTH_KIND, relay_mod.INVITE_CLAIM_KIND, int(Kind.EPOCH_KEYS),
+        giftwrap.GIFT_WRAP_KIND)
 
 
 # ============================================================== bridge: the door
@@ -1176,9 +1172,10 @@ def test_join_requests_are_approved_with_a_history_choice_or_declined(node, work
     # a key ring sent by a member who is not the topic's admin opens, and is not used
     trust = Trust.load(workstation.home / "nostr.toml")
     with ui.TopicSession(trust, LocalSigner(STRANGER_SK), timeout_s=WAIT) as rogue_session:
-        rogue = ui.gift_wrap(rogue_session, STRANGER_SK, friend, ui.KEYRING_KIND,
-                             [["h", "ops"], ["t", "camp"]],
-                             ui.keyring_content("camp", "ops", "ops", {9: "77" * 32}, 9, "rotate"))
+        rogue = giftwrap.wrap(
+            rogue_session.signer, friend, ui.KEYRING_KIND, [["h", "ops"], ["t", "camp"]],
+            ui.keyring_content("camp", "ops", "ops", {9: "77" * 32}, 9, "rotate"),
+            created_at=int(time.time()))
         rogue_session.relay.publish(rogue)
     friend_view = node({"scenario": "session", "secret": FRIEND_SK.hex(),
                         "trust": workstation.trust, "timeout_s": WAIT, "topics": ["ops"]})
@@ -2454,7 +2451,6 @@ def test_public_harness_switcher_and_docs_chapters(tmp_path):
         assert js("document.querySelector('.landing h1').textContent") == "Agent switchboard"
         assert js("""document.querySelector('.chassis').getBoundingClientRect().bottom <=
                   document.querySelector('.gate').getBoundingClientRect().top""")
-        assert "maywe" not in js("document.body.innerText.toLowerCase()")
         assert js("[...document.querySelectorAll('.overview strong')].map(s=>s.textContent)") == [
             "wss://crosswire.sh", "End-to-end encrypted", "3 roles", "7"]
         assert js("document.querySelector('.wordmark').textContent.trim()") == "crosswire.sh"

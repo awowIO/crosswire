@@ -57,7 +57,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hmac
-import ipaddress
 import itertools
 import json
 import re
@@ -79,17 +78,18 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, unquote_plus, urlsplit
 
 from .. import __version__
-from ..cli.output import safe_text
-from ..crypto.event import DEFAULT_WAIT_S
+from .._serve import Stopped, stoppable
+from ..crypto.event import DEFAULT_WAIT_S, dumps
 from ..errors import NostrError
+from ..output import safe_text
 from ..protocol.blossom import BlossomError
 from ..protocol.relay import RelayError
-from ..storage import spool
-from ..storage import watcher as watchers
+from ..protocol.ws import is_loopback
 from ..storage._files import write_private
 from ..storage.identity import DEFAULT_NAME, home
 from ..storage.origin import slug as harness_slug
 from . import server as mcp
+from . import watcher as watchers
 from .oauth import (
     AUTHORIZE,
     OAUTH_FILE,
@@ -200,15 +200,6 @@ def http_address(http, bind, port: int | None) -> tuple[str, int] | None:
     return host or DEFAULT_HOST, DEFAULT_PORT if at is None else at
 
 
-def is_loopback(host: str) -> bool:
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _host_name(header: str | None) -> str | None:
     """The host a `Host` header names, without its port: `a:1` → `a`, `[::1]:7` → `::1`."""
     if not header:
@@ -300,10 +291,6 @@ def load_token(path: str | Path) -> str:
 
 
 # -------------------------------------------------------------- streams, sessions
-def _dumps(value) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
-
 def _frame(event: str, data: str, ident: int | None = None) -> bytes:
     """One server-sent event. Compact JSON holds no newline, so `data` is one line."""
     head = f"event: {event}\n" + (f"id: {ident}\n" if ident is not None else "")
@@ -375,7 +362,6 @@ class _Stream:
 class _Session:
     id: str
     legacy: bool                            # opened by GET /sse, else by initialize
-    protocol: str | None = None
     streams: set[_Stream] = field(default_factory=set)
     # who opened it: the OAuth grant of its bearer, None for the server's own token.
     # Only a bearer of the same grant (its tokens rotate) may use it, so one client's
@@ -428,7 +414,7 @@ class _Exchange:
             self.sent_bytes += len(body)
 
     def json(self, status: int, value, headers: dict | None = None) -> None:
-        self.send(status, _dumps(value).encode(), "application/json; charset=utf-8", headers)
+        self.send(status, dumps(value).encode(), "application/json; charset=utf-8", headers)
 
     def stream(self, headers: dict | None = None) -> None:
         """Begin a text/event-stream answer: it ends when this connection closes."""
@@ -745,10 +731,8 @@ class McpHttp:
                           rpc=-32700 if rpc else None) from exc
 
     # ---- sessions
-    def _open(self, out: _Exchange, *, legacy: bool, protocol: str | None = None,
-              client: str | None = None) -> _Session:
-        session = _Session(secrets.token_urlsafe(32), legacy, protocol, grant=out.grant,
-                           client=client)
+    def _open(self, out: _Exchange, *, legacy: bool, client: str | None = None) -> _Session:
+        session = _Session(secrets.token_urlsafe(32), legacy, grant=out.grant, client=client)
         with self._lock:
             if self._closed:
                 raise _Status(HTTPStatus.SERVICE_UNAVAILABLE, "this server is stopping")
@@ -809,15 +793,13 @@ class McpHttp:
             done = next((r for r in replies if isinstance(r, dict) and "result" in r
                          and r.get("id") == opening[0]["id"]), None)
             if done is not None:
-                out.session = self._open(out, legacy=False,
-                                         protocol=done["result"]["protocolVersion"],
-                                         client=_client_name(opening[0]))
+                out.session = self._open(out, legacy=False, client=_client_name(opening[0]))
                 headers[SESSION_HEADER] = out.session.id
         if reply is None:
             out.send(HTTPStatus.ACCEPTED, headers=headers)
         elif _only_sse(handler):
             out.stream(headers)
-            data = _dumps(reply)
+            data = dumps(reply)
             handler.wfile.write(_frame("message", data, next(self._ids)))
             out.sent_bytes += len(data.encode())
         else:
@@ -875,7 +857,7 @@ class McpHttp:
         if reply is None:
             out.send(HTTPStatus.ACCEPTED)
             return
-        frame = _frame("message", _dumps(reply), next(self._ids))
+        frame = _frame("message", dumps(reply), next(self._ids))
         with self._lock:
             streams = list(session.streams)
         for stream in streams:
@@ -1236,7 +1218,7 @@ def serve(args, address: tuple[str, int]) -> dict:
     try:
         print(json.dumps(banner(server.url, host, token, token_file, home_dir=args.home,
                                 persona=args.identity)), flush=True)
-        with spool._stoppable(), contextlib.suppress(spool.Stopped):  # how this command ends
+        with stoppable(), contextlib.suppress(Stopped):  # how this command ends
             threading.Event().wait()
     finally:
         server.stop()
@@ -1274,9 +1256,3 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                              "text, once as minified JSON text (default); structured, as "
                              "structuredContent with a one-line text summary; both, the same "
                              "JSON in each")
-
-
-__all__ = ["CAPABILITY", "DEFAULT_HOST", "DEFAULT_PORT", "SHOWN_TOKEN", "TOKEN_FILE", "McpHttp",
-           "McpHttpError", "McpServer", "banner", "capability_url", "http_address", "is_loopback",
-           "load_token", "loopback_host", "mcp_address", "openapi", "origin_allowed", "redact",
-           "request_origin", "serve"]

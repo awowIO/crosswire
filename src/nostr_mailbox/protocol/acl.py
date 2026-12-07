@@ -43,7 +43,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from ..crypto import bech32, secp256k1
-from ..crypto.event import Event, InvalidEvent, verify_event
+from ..crypto.event import HEX64, Event, InvalidEvent, verify_event
 from ..storage.profile import ProfileError
 
 GRANT, REVOKE, INVITE, CLAIM = 4420, 4421, 4422, 4423
@@ -56,7 +56,6 @@ CLAIM_DOMAIN = b"agent-mailbox/claim/v1"
 INVITE_PREFIX = "inv_"
 INVITE_VERSION = 2                      # agent-mailbox's self-contained invite token
 _PART = re.compile(r"^(inbox|bus|topic:[a-z0-9][a-z0-9._-]*)$")
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _STAMP = re.compile(r"^[0-9]{1,12}$")
 
 
@@ -118,7 +117,7 @@ class Grant:
 
     def to_dict(self) -> dict:
         return {"grantee": self.grantee,
-                "npub": bech32.encode(bech32.NPUB, bytes.fromhex(self.grantee)),
+                "npub": bech32.npub(self.grantee),
                 "scope": self.scope, "parts": list(self.parts), "trust": self.trust,
                 "read_replies": self.read_replies, "source": self.source,
                 "proof": list(self.proof), "granted_at": self.granted_at,
@@ -231,7 +230,7 @@ def derive(owner: str, events: Iterable[Event], *, relay: str, at: int) -> AclSt
             except AclError as exc:
                 state.rejected.append((event.id, str(exc)))
                 continue
-            if not _HEX64.fullmatch(grantee) or grantee == owner:
+            if not HEX64.fullmatch(grantee) or grantee == owner:
                 state.rejected.append((event.id, "a grant names one peer other than the owner"))
                 continue
             confirms = [i for i in event.values("e") if i in invites]

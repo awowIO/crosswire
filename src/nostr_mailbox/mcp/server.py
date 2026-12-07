@@ -138,11 +138,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
-from .. import __version__
+from .. import __version__, switches
+from .._serve import Stopped, stoppable
 from ..cli import commands as cli
-from ..cli.output import display, safe_text
-from ..crypto.event import DEFAULT_WAIT_S
+from ..crypto import bech32
+from ..crypto.event import DEFAULT_WAIT_S, dumps
 from ..errors import NostrError
+from ..output import display, safe_text
 from ..protocol import keyring as keyrings
 from ..protocol import transport
 from ..protocol.backend import (
@@ -189,7 +191,7 @@ from ..storage.profile import (
 from ..storage.vault import VaultError
 
 if TYPE_CHECKING:
-    from ..storage.watcher import Watcher
+    from .watcher import Watcher
 
 # Newest first: a client asking for one of these gets it, any other gets the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -344,10 +346,6 @@ class FrameError(NostrError):
         self.framed = framed
 
 
-def _dumps(value) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
-
 def _call_of(tool: str, **arguments) -> dict:
     return {"tool": tool, "arguments": arguments}
 
@@ -486,7 +484,6 @@ def _board_schema(name: str) -> dict:
 
 # ------------------------------------------------------------------------ the tools
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": PAGE_ROWS_MAX, "default": PAGE_ROWS}
-_ID = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 _REPLY = {"type": "string", "pattern": "^[0-9a-f]{8,64}$"}
 _KIND = {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"}
 _FLAG = {"type": "boolean", "default": False}
@@ -517,10 +514,10 @@ TOOLS: list[dict] = [
            "headers_only": _HEADERS, "limit": _LIMIT, "cursor": _STRING}),
     _tool("mailbox_history", "Replay without settling, newest page first; cursor pages "
           "back. id returns one full message.",
-          {"channel": _STRING, "persona": _STRING, "id": _ID, "kind": _KIND,
+          {"channel": _STRING, "persona": _STRING, "id": _HEX64, "kind": _KIND,
            "headers_only": _HEADERS, "limit": _LIMIT, "cursor": _STRING}),
     _tool("mailbox_ack", "Record one outcome after acting. deferred keeps it pending.",
-          {"channel": _STRING, "persona": _STRING, "id": _ID,
+          {"channel": _STRING, "persona": _STRING, "id": _HEX64,
            "disposition": {"type": "string", "enum": list(DISPOSITIONS), "default": "handled"},
            "result_ref": _STRING, "note": _STRING},
           ("channel", "id")),
@@ -578,7 +575,6 @@ def _offered(tool: dict, *, local_files: bool, persona: bool) -> dict:
 
 _CATALOGS = {(local, persona): [_offered(t, local_files=local, persona=persona) for t in TOOLS]
              for local in (True, False) for persona in (True, False)}
-REMOTE_TOOLS = _CATALOGS[False, True]
 
 
 def tools(*, local_files: bool = True, persona: bool = True) -> list[dict]:
@@ -950,7 +946,9 @@ class _Call:
         return args
 
     def run(self, command: list[str], **parts) -> dict:
-        return _execute(self.parse(command, **parts))
+        args = self.parse(command, **parts)
+        with _protocol_safe():
+            return args.func(args)
 
     def context(self, where: _Where) -> argparse.Namespace:
         """The root flags of a session opened in `where`, and this call's seat (`watch`
@@ -959,14 +957,6 @@ class _Call:
 
     def cancelling(self, hook: Callable[[], None]):
         return self.cancel.hooked(hook) if self.cancel is not None else contextlib.nullcontext()
-
-
-def _execute(args: argparse.Namespace) -> dict:
-    with _protocol_safe():
-        result = args.func(args)
-    if isinstance(result, dict):
-        result.pop("_exit", None)
-    return result
 
 
 @contextlib.contextmanager
@@ -1092,7 +1082,7 @@ def _bus(call: _Call) -> dict | None:
     return {"topic": None, "campaign": Trust.load(path).campaign, "declaration": str(path)}
 
 
-def _bus_id(call: _Call, campaign: str, default: dict | None) -> str:
+def _bus_id(campaign: str, default: dict | None) -> str:
     """The channel id of `campaign`'s own bus here: `bus` when that is the default."""
     if default is not None and default["topic"] is None and default["campaign"] == campaign:
         return BUS
@@ -1112,7 +1102,7 @@ def _labels(call: _Call) -> Callable[[str], str]:
             # listed with this reason by mailbox_list(detail="diagnostics").
             reason = f"nostr-mailbox mcp: persona file {path} labels no author: {exc}"
             print(safe_text(reason, single_line=True), file=sys.stderr)
-    return lambda pubkey: names.get(pubkey) or cli._npub(pubkey)
+    return lambda pubkey: names.get(pubkey) or bech32.npub(pubkey)
 
 
 def _row(message: Message, label: Callable[[str], str], *, body: bool = True) -> dict:
@@ -1152,7 +1142,7 @@ def _page(rows: list[dict], limit: int) -> tuple[list[dict], str | None]:
     page: list[dict] = []
     used = 2                                            # the array's brackets
     for row in rows[:limit]:
-        size = len(_dumps(row).encode()) + (1 if page else 0)
+        size = len(dumps(row).encode()) + (1 if page else 0)
         if page and used + size > PAGE_BYTES:
             return page, (f"{len(page)} row{'s' if len(page) != 1 else ''}, {used:,} of "
                           f"{PAGE_BYTES:,} bytes ({100 * used / PAGE_BYTES:.0f}%); "
@@ -1169,7 +1159,7 @@ def _scope(*parts) -> str:
 
 
 def _cursor(scope: str, anchor: str) -> str:
-    raw = _dumps({"v": 1, "s": scope, "a": anchor}).encode()
+    raw = dumps({"v": 1, "s": scope, "a": anchor}).encode()
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
@@ -1279,7 +1269,7 @@ def _org(call: _Call, campaign: str, *, channels: list[dict], pubkeys: dict,
            "registry_file": str(entry_path) if entry else None,
            "default": campaign == default_org,
            "declaration": declared,
-           "operators": ([cli._npub(k) for k in sorted(trust.operator_pubkeys)] if trust
+           "operators": ([bech32.npub(k) for k in sorted(trust.operator_pubkeys)] if trust
                          else entry.get("operator_pubkeys", [])),
            "personas": [{"name": name,
                          "roles": _roles(trust, pubkeys.get(name)) if trust else None}
@@ -1341,7 +1331,7 @@ def _summary_rows(call: _Call, default: dict | None, *, for_mcp: bool = False) -
     root, pubkey = call.root, _own_pubkey(call)
     # Read once, before any row: a value other than 0 or 1 refuses the whole list, as it
     # refuses the acts it governs, rather than turning every row into an error.
-    withhold = for_mcp and not transport.enabled(ALLOW_OPERATOR_ENV)
+    withhold = for_mcp and not switches.enabled(ALLOW_OPERATOR_ENV)
 
     def mine(where: _Where, *capabilities: str) -> list[str]:
         return [c for c in capabilities
@@ -1359,7 +1349,7 @@ def _summary_rows(call: _Call, default: dict | None, *, for_mcp: bool = False) -
                     rows.append({"id": f"org/{campaign}/bus", "org": campaign,
                                  "error": problem})
                 continue
-            channel = _bus_id(call, campaign, default)
+            channel = _bus_id(campaign, default)
             row = {"id": channel, "name": BUS, "org": campaign, "access": "member",
                    "capabilities": ["read", "post", "board", *mine(
                        _Where(channel, (f"--trust={declared}",), None), "invite")]}
@@ -1779,7 +1769,7 @@ def _as_cli(call: _Call, where: _Where, *command: str) -> str:
     call's home and in `where`: what a refusal hands over to copy. `command` is written
     as a shell reads it."""
     prefix = ["nostr-mailbox"]
-    if call.root != Path(os.path.expanduser(os.environ.get(HOME_ENV) or DEFAULT_HOME)):
+    if call.root != home():
         prefix += ["--home", str(call.root)]
     if call.persona != DEFAULT_NAME:
         prefix += ["--persona", call.persona]
@@ -1792,7 +1782,7 @@ def _operator_withheld(call: _Call, where: _Where, act: str) -> Trust | None:
     neither CROSSWIRE_MCP_ALLOW_OPERATOR=1 nor the call's server (`operator_acts`) hands
     its client `act`, one of `OPERATOR_ACTIONS`: the act is then withheld from it. None
     when it is not."""
-    if transport.enabled(ALLOW_OPERATOR_ENV) or act in call.operator_acts:
+    if switches.enabled(ALLOW_OPERATOR_ENV) or act in call.operator_acts:
         return None
     pubkey = _own_pubkey(call)
     if pubkey is None:
@@ -1887,7 +1877,7 @@ def _tool_invite(call: _Call, args: dict) -> dict:
         _operator_only(call, where, "mailbox_invite", field="target",
                        command=_as_cli(call, where, "invite"))
         out = call.run(["invite"], options=options, scope=[where.flags[0]])
-        channel = _bus_id(call, name, _bus(call))
+        channel = _bus_id(name, _bus(call))
     else:
         _keeper_of(call, name, "target")
         where = _Where(name, (f"--topic={name}",), name)
@@ -2126,7 +2116,7 @@ def call_tool(name: str, arguments: dict | None, *, home_dir: str | Path | None 
     except (EventTooLarge, EventTooLargeForRelay) as exc:
         raise _too_large(exc, local_files) from exc
     if watcher is not None:
-        from ..storage.watcher import DIGESTED
+        from .watcher import DIGESTED
         if name == "mailbox_join":
             watcher.discover()
         if name in DIGESTED:
@@ -2184,8 +2174,8 @@ def _answer(payload: dict, *, error: bool, results: str = RESULT_MODES[0]) -> di
     (`text`); structuredContent and a summary, a refusal's text whole (`structured`); or
     the same JSON in each (`both`)."""
     if results == "text":
-        return {"content": [{"type": "text", "text": _dumps(payload)}], "isError": error}
-    text = _summary(payload) if results == "structured" and not error else _dumps(payload)
+        return {"content": [{"type": "text", "text": dumps(payload)}], "isError": error}
+    text = _summary(payload) if results == "structured" and not error else dumps(payload)
     return {"content": [{"type": "text", "text": text}], "structuredContent": payload,
             "isError": error}
 
@@ -2319,7 +2309,7 @@ def _usage_one(request, reply, *, request_bytes: int | None, response_bytes: int
              if isinstance(part, dict) and isinstance(part.get("text"), str)]
     structured = result.get("structuredContent")
     out["text_bytes"] = sum(len(text.encode()) for text in texts)
-    out["structured_bytes"] = (len(_dumps(structured).encode()) if structured is not None
+    out["structured_bytes"] = (len(dumps(structured).encode()) if structured is not None
                                else 0)
     payload = structured if isinstance(structured, dict) else json.loads(texts[0])
     if result.get("isError") is True:
@@ -2358,8 +2348,8 @@ def usage_records(message, reply, *, request_bytes: int | None, response_bytes: 
     for one in message:
         answer = (answers.get(_request_key(one["id"]))
                   if isinstance(one, dict) and "id" in one else None)
-        out.append(_usage_one(one, answer, request_bytes=len(_dumps(one).encode()),
-                              response_bytes=len(_dumps(answer).encode()) if answer else 0,
+        out.append(_usage_one(one, answer, request_bytes=len(dumps(one).encode()),
+                              response_bytes=len(dumps(answer).encode()) if answer else 0,
                               root=root))
     return out
 
@@ -2585,8 +2575,7 @@ def serve_stdio(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None, *
     (`watcher.Watcher`) for as long as it lasts, and stops it, every thread of it
     joined, however it ends. `results` is the results mode (`result_mode`), and every
     message read leaves a usage record (`telemetry`)."""
-    from ..storage import spool
-    from ..storage import watcher as watchers
+    from . import watcher as watchers
     mode = result_mode(results)
     inp = stdin if stdin is not None else sys.stdin.buffer
     out = stdout if stdout is not None else sys.stdout.buffer
@@ -2597,9 +2586,9 @@ def serve_stdio(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None, *
         running = server["watcher"] = watchers.Watcher.of_server(server).start()
     session = _StdioSession(out, server, results=mode)
     try:
-        with spool._stoppable():
+        with stoppable():
             return _serve(inp, session)
-    except spool.Stopped as exc:
+    except Stopped as exc:
         print(f"nostr-mailbox mcp: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
         session.cancel_all()
         return 0

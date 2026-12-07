@@ -9,6 +9,27 @@
   and `nostr_mailbox.cli` / `nostr_mailbox.mcp` stand for `cli.commands` /
   `mcp.server`. A checkout adds `src/`, not `skills/nostr-mailbox/`, to `sys.path`.
   `sync_plugin.py --install` copies the package into a skill-only harness's folder.
+- Each layer now imports only what sits below it: `crypto` imports no other subpackage,
+  and `storage` only `crypto`. Four modules moved to where their imports put them:
+  `cli/output.py` and `console/_serve.py` to the package root (`output`, `_serve`),
+  `crypto/giftwrap.py` to `protocol/`, and `storage/watcher.py` to `mcp/`. `switches.py`
+  holds the 0-or-1 policy switches read from the environment. Every flat name still
+  imports. `crosswire listen` is `cli.commands.cmd_listen` (it was `spool.listen`), and
+  `Stopped` and `stoppable` are in `_serve`.
+- Removed, as nothing called them: `NostrRelayChannelBackend.follow`, `.pending`, `.own`
+  and `deliver_own`; `mcp.REMOTE_TOOLS`, `profile.TRANSPORT_FILE`, `spool.ENDINGS`;
+  `python -m nostr_mailbox.console.server`; and parameters no caller passed
+  (`Dropbox(signer=)`, which is now the session's signer, `Dropbox.read(mark=)`,
+  `Dropbox.approve(note=)`, `adopt_directive(now=)`, `deliver_handoff(now=)`,
+  `BlossomClient(auth_ttl_s=)`, `spool.show(clock=)`). A `campaign_key` given as
+  `nsec1…` was advertised and never worked; a declaration takes 64 hex characters.
+- The Web Console opens key rings with the library's NIP-59 code (`protocol.giftwrap`),
+  as the CLI and the MCP server do, in place of a copy of its own that checked less: a
+  gift wrap addressed to more than this key, or whose seal carries tags, is now refused
+  there too.
+- The Web Console page no longer carries the hosted waitlist form or its publishable
+  keys. Its "Request an invite" card says who to ask and links `crosswire.sh`, and the
+  page sends a visitor's address to no service.
 
 - Stdio MCP attaches a post's `files` only from under the server's working directory,
   or from `mcp --attach-root DIR` (repeatable) or `CROSSWIRE_ATTACH_ROOT` instead, by

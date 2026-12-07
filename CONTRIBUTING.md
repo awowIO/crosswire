@@ -2,9 +2,10 @@
 
 ## Run the checkout
 
-Use Python 3.12 or newer and uv. The CLI lives in the skill so that a harness can
-copy the folder and run it with the standard library. The installed entry point
-uses the same parser and implementation.
+Use Python 3.12 or newer and uv. The package lives in `src/nostr_mailbox/` and runs on
+the standard library. The skill folder carries a launcher for it
+(`skills/nostr-mailbox/scripts/nostr_mailbox.py`), so a harness with only that folder
+runs the same parser and implementation as the installed entry points.
 
 ```bash
 uv sync --dev

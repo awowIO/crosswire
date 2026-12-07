@@ -47,12 +47,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..crypto import giftwrap, secp256k1
-from ..crypto.event import Event, dumps, now
+from ..crypto import secp256k1
+from ..crypto.event import HEX64, Event, dumps, now
 from ..storage import vault
 from ..storage._files import PRIVATE, make_private_dirs, require_private_dirs
 from ..storage.identity import IdentityError, Signer, load_identity
 from ..storage.profile import EpochKeys, Kind, ProfileError, Trust
+from . import giftwrap
 from .groups import Topic
 from .relay import RelayClient
 
@@ -63,7 +64,6 @@ REDEEM_DOMAIN = b"nostr-mailbox/topic-redeem/v1"
 FILE_SCHEMA = "cf.keyring-file/1"
 MODES = ("create", "full_history", "forward_only", "rotate")
 HISTORY = ("all", "from-now")
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _EPOCH = re.compile(r"^[1-9][0-9]{0,8}$")
 
 
@@ -131,7 +131,7 @@ def _epochs(raw, what: str) -> dict[int, str]:
     for epoch, key in raw.items():
         if not isinstance(epoch, str) or not _EPOCH.fullmatch(epoch):
             raise KeyRingError(f"{what}: an epoch is not a positive integer")
-        if not isinstance(key, str) or not _HEX64.fullmatch(key):
+        if not isinstance(key, str) or not HEX64.fullmatch(key):
             raise KeyRingError(f"{what}: an epoch key is not 64 lowercase hex")
         out[int(epoch)] = key
     return out

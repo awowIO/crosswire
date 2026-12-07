@@ -20,9 +20,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from ..crypto import nip44
+from ..crypto.event import Event, InvalidEvent, dumps, event_id, unsigned, verify_event
+from ..errors import NostrError
 from ..storage.identity import Signer, pairwise_key
-from . import nip44
-from .event import Event, InvalidEvent, NostrError, dumps, event_id, unsigned, verify_event
 
 SEAL_KIND = 13
 GIFT_WRAP_KIND = 1059

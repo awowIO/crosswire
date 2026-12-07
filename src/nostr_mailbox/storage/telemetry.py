@@ -38,7 +38,8 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ..cli.output import safe_text
+from ..output import safe_text
+from . import origin
 from ._files import PRIVATE, NotPrivate, make_private_dirs, require_private_dirs
 
 PATH_ENV, NO_TELEMETRY_ENV = "CROSSWIRE_TELEMETRY_PATH", "CROSSWIRE_NO_TELEMETRY"
@@ -62,20 +63,20 @@ TOKEN_NOTE = (f"estimated_tokens = total_response_bytes / {BYTES_PER_TOKEN} (o20
               "what the client puts in context")
 
 
-def path(env: Mapping[str, str] = os.environ) -> Path:
+def path() -> Path:
     """Where records go: CROSSWIRE_TELEMETRY_PATH, else under XDG_STATE_HOME (when it
     names an absolute directory), else under ~/.local/state."""
-    named = (env.get(PATH_ENV) or "").strip()
+    named = (os.environ.get(PATH_ENV) or "").strip()
     if named:
         return Path(named).expanduser()
-    state = (env.get("XDG_STATE_HOME") or "").strip()
+    state = (os.environ.get("XDG_STATE_HOME") or "").strip()
     base = Path(state) if state and Path(state).is_absolute() else Path.home() / ".local/state"
     return base / "crosswire" / FILE_NAME
 
 
-def disabled(env: Mapping[str, str] = os.environ) -> bool:
-    """CROSSWIRE_NO_TELEMETRY set to anything but empty, 0, false or no."""
-    return (env.get(NO_TELEMETRY_ENV) or "").strip().lower() not in ("", "0", "false", "no")
+def disabled() -> bool:
+    """CROSSWIRE_NO_TELEMETRY switched on."""
+    return origin.switched_on(NO_TELEMETRY_ENV)
 
 
 def now() -> str:
@@ -158,7 +159,7 @@ def record(fields: Mapping) -> bool:
     if disabled():
         return False
     out = {name: fields.get(name) for name in FIELDS}
-    out["v"], out["ts"] = SCHEMA, fields.get("ts") or now()
+    out["v"], out["ts"] = SCHEMA, now()
     out["estimated_tokens"] = tokens(out["total_response_bytes"])
     return _SINK.append(out)
 

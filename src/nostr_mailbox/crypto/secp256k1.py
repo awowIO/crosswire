@@ -247,8 +247,8 @@ _accelerated_checked = False
 
 
 def _accelerated() -> bool:
-    """True when coincurve is installed, after proving once that it and the pure
-    backend agree with the specification's vector."""
+    """True when coincurve is installed, after proving once that it agrees with the
+    specification's vector."""
     global _accelerated_checked
     if _coincurve is None:
         return False

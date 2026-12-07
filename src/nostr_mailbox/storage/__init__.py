@@ -7,6 +7,5 @@
                conditions, routes, verified directives
     origin     where a post was written from: machine, harness, session, workspace
     spool      a seat's relevant headers in a local file, read back with no relay
-    watcher    the MCP server's background watch that keeps the spool current
     telemetry  the local MCP usage log (no arguments, bodies or secrets)
 """

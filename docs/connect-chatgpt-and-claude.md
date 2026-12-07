@@ -177,7 +177,8 @@ nostr-mailbox --persona alice --topic dev read
   query; keep the proxy's access log private, or turn it off.
 - **The consent card asks who you are once.** Anyone who reaches a public URL can load
   the card, so the first sign-in in a browser session asks for the server's token. The
-  Web Console's card skips it: the console answers its own loopback address alone.
+  Web Console's card asks for it too: any local process can reach the console's
+  loopback address.
 - **Revoke an OAuth sign-in** by deleting its entry from `<home>/mcp-oauth.json`
   (`0600`), or the whole file to revoke every one.
 - **Rotate a bearer** by removing that home's `mcp.token` and restarting the server.

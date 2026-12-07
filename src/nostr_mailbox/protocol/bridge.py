@@ -24,9 +24,9 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ..cli.output import safe_text
 from ..crypto import bech32
-from ..crypto.event import NostrError
+from ..errors import NostrError
+from ..output import safe_text
 from ..storage.profile import DirectiveLedger
 from .backend import CampaignSession
 
@@ -49,8 +49,8 @@ class BridgeError(NostrError):
     """The file a harness reads would not take what was offered."""
 
 
-def _stamp(now: datetime | None) -> str:
-    return (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _stamp() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def entry(stamp: str, body: str) -> str:
@@ -132,7 +132,7 @@ def _verify(command: str, staged_name: str, candidate: str, text: str, *,
 
 def adopt_directive(session: CampaignSession, event_id: str, *, operator_file: str | Path,
                     graph_digest: str | None = None, verify_cmd: str | None = None,
-                    wake_file: str | Path | None = None, now: datetime | None = None) -> dict:
+                    wake_file: str | Path | None = None) -> dict:
     """Adopt one signed operator directive into `operator_file` on this machine.
 
     Refused, with nothing written, unless every one of these holds: the directive is in
@@ -178,9 +178,9 @@ def adopt_directive(session: CampaignSession, event_id: str, *, operator_file: s
         raise BridgeError(
             f"directive {earlier[0].event_id[:12]}… (sequence {earlier[0].seq}) comes "
             f"first and is not adopted yet; adopt it before sequence {directive.seq}")
-    npub = bech32.encode(bech32.NPUB, bytes.fromhex(directive.operator))
+    npub = bech32.npub(directive.operator)
     source = f"{SOURCE_SCHEME}{event_id} seq={directive.seq} operator={npub}"
-    stamp, already = _stamp(now), event_id in adopted
+    stamp, already = _stamp(), event_id in adopted
     verify = "not run: already adopted" if already else None
     if not already:
         text = directive.text.strip()
@@ -188,7 +188,7 @@ def adopt_directive(session: CampaignSession, event_id: str, *, operator_file: s
             raise BridgeError("directive contains controls unsafe to adopt verbatim")
         body = f"{SOURCE}{source}\n\n{text}"
         for line in body.splitlines():          # checked BEFORE the append-only write
-            if line.startswith("## ") or ENTRY.fullmatch(line):
+            if line.startswith("## "):         # every entry header (`ENTRY`) starts so
                 raise BridgeError(
                     f"directive {short} carries a line that would read as an entry header "
                     f"in {path.name}: {line!r}. It was not adopted; appended, it would "
@@ -213,14 +213,14 @@ def adopt_directive(session: CampaignSession, event_id: str, *, operator_file: s
 
 # ------------------------------------------------------------------- handoff delivery
 def deliver_handoff(text: str, first_line: str, *, out: str | Path,
-                    wake_file: str | Path | None = None, now: datetime | None = None) -> dict:
+                    wake_file: str | Path | None = None) -> dict:
     """Replace `out`, whole, with a rendered handoff packet, and post one DISPATCH line
     naming it to `wake_file` when one is given."""
     path = Path(out)
     write_whole(path, safe_text(text))
     wake = None
     if wake_file:
-        wake = (f"DISPATCH {_stamp(now)} inbox: {path.name} — "
+        wake = (f"DISPATCH {_stamp()} inbox: {path.name} — "
                 f"{first_line.strip()[:WAKE_EXCERPT]}")
         append_line(wake_file, wake)
     return {"written": str(path), "wake": wake}

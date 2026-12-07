@@ -3028,12 +3028,12 @@ def test_the_dropbox_holds_forged_threads_poisoned_payloads_and_shared_tokens(
     clock = lambda: time.time() + later["offset"]           # noqa: E731
     with CampaignSession(Trust.load(tmp_path / "alice/nostr.toml"), key["alice"],
                          timeout_s=WAIT, clock=clock) as session:
-        box = Dropbox(session, key["alice"], state_path=tmp_path / "alice/late.json",
+        box = Dropbox(session, state_path=tmp_path / "alice/late.json",
                       user_home=desk, profile_home=tmp_path / "alice")
         token, _ = box.invite(scope="send_only", until=int(time.time()) + 60)
         with CampaignSession(Trust.load(tmp_path / "dave/nostr.toml"), key["dave"],
                              timeout_s=WAIT) as theirs:
-            Dropbox(theirs, key["dave"], state_path=tmp_path / "dave/late.json",
+            Dropbox(theirs, state_path=tmp_path / "dave/late.json",
                     user_home=desk, profile_home=tmp_path / "dave").claim(token)
         later["offset"] = 3600
         assert box.settle_claims() == [] and key["dave"].pubkey not in box.acl_state(
@@ -3050,7 +3050,7 @@ def _desk(tmp_path, monkeypatch) -> Path:
 
 def _box(tmp_path, name: str, session: CampaignSession, user_home: Path) -> Dropbox:
     """The Dropbox the CLI builds for `name`, on the same state file."""
-    return Dropbox(session, session.signer, state_path=tmp_path / name / "mail" / f"{name}.json",
+    return Dropbox(session, state_path=tmp_path / name / "mail" / f"{name}.json",
                    user_home=user_home, profile_home=tmp_path / name)
 
 

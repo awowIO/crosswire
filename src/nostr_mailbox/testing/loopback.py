@@ -55,7 +55,7 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from ..console._serve import Listener
+from .._serve import Listener
 from ..crypto import secp256k1
 from ..crypto.event import (
     ADDRESSABLE,
@@ -275,7 +275,6 @@ class LoopbackRelay:
         self.groups: dict[str, _Group] = {}
         self.members: set[str] = set()
         self.drop_next_ok = False
-        self.disconnects: list[str] = []
         self.heard: list[str] = []          # the verb of every client message, in order
         self.blossom = _Blobs(self._may, lambda: self.clock(), self._blob_host,
                               self._blob_origin)        # one clock, even if it is swapped
@@ -388,8 +387,8 @@ class LoopbackRelay:
                 connection.send(["AUTH", connection.challenge])
             while True:
                 self._handle(connection, request.ws.recv_text(None))
-        except ws.WebSocketError as exc:    # how every connection ends; kept for tests
-            self.disconnects.append(str(exc))
+        except ws.WebSocketError:           # how every connection ends
+            pass
         finally:
             if connection is not None:
                 with self._lock:

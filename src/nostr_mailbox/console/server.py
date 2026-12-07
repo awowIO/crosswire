@@ -171,22 +171,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .. import __version__
+from .. import __version__, switches
 from ..cli import commands as cli
-from ..cli.output import PEER
 from ..crypto import bech32, nip44
 from ..crypto.event import (
     DEFAULT_WAIT_S,
+    HEX64,
     Event,
-    InvalidEvent,
-    NostrError,
     dumps,
-    event_id,
     now,
     order,
     supersedes,
 )
-from ..crypto.event import verify_event as _verify_event
+from ..errors import NostrError
 from ..mcp import server as mcp
 from ..mcp.http import (
     MCP,
@@ -199,7 +196,8 @@ from ..mcp.http import (
     redact,
 )
 from ..mcp.oauth import OAUTH_FILE, WELL_KNOWN_SERVER, _cookies
-from ..protocol import transport
+from ..output import PEER
+from ..protocol import acl, giftwrap, pairwise, transport
 from ..protocol.backend import (
     BUS,
     DISPOSITIONS,
@@ -212,29 +210,40 @@ from ..protocol.backend import (
     normalize_meta,
 )
 from ..protocol.blossom import MAX_BLOB_BYTES, BlossomError
-from ..protocol.groups import ROLE_TAG, ROLES, role_of
+from ..protocol.groups import (
+    CREATE_GROUP,
+    DELETE_EVENT,
+    JOIN_REQUEST,
+    PUT_USER,
+    REMOVE_USER,
+    ROLE_TAG,
+    ROLES,
+    TOPIC_ID,
+    TopicError,
+    role_of,
+)
+from ..protocol.keyring import SCHEMA as KEYRING_SCHEMA
 from ..protocol.keyring import KeyRing
 from ..protocol.mailbox import Dropbox
 from ..protocol.relay import (
-    INVITE_CLAIM_KIND,
     INVITE_TTL,
     NCLI_CONFIG,
     RelayAdmin,
     RelayError,
     fetch_info,
 )
-from ..storage import spool, vault
+from ..storage import origin, spool, vault
 from ..storage._files import write_private
 from ..storage.identity import (
-    AUTH_KIND,
-    BLOSSOM_AUTH_KIND,
     DEFAULT_HOME,
     DEFAULT_NAME,
     MAX_REQUEST_BYTES,
     Identity,
     IdentityError,
+    LocalSigner,
     SignerServer,
     create_identity,
+    display_name,
     home,
     load_identity,
 )
@@ -258,14 +267,11 @@ BOOT_FRAGMENT = "boot"                  # `<console>/#boot=<code>`: the sign-in 
 ALLOW_PAIR_ENV = "CROSSWIRE_UI_ALLOW_PAIR"
 
 # The wire of shared topics and mailboxes, beside the campaign kinds of profile.Kind.
-NIP59_SEAL, GIFT_WRAP = 13, 1059
-KEYRING_KIND = 8892
-PUT_USER, REMOVE_USER, DELETE_EVENT, CREATE_GROUP, JOIN_REQUEST = 9000, 9001, 9005, 9007, 9021
-MAIL_KINDS = frozenset({4410, 4411, 4412, 4420, 4421})
-KEYRING_SCHEMA = "cf.keyring/1"
+NIP59_SEAL, GIFT_WRAP = giftwrap.SEAL_KIND, giftwrap.GIFT_WRAP_KIND
+KEYRING_KIND = int(Kind.EPOCH_KEYS)
+MAIL_KINDS = frozenset({pairwise.ENVELOPE, pairwise.RECEIPT, pairwise.SEAL, acl.GRANT,
+                        acl.REVOKE})
 GRANT_MODES = ("full_history", "forward_only")
-TOPIC_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")   # a NIP-29 id that is also a slug
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 # What the console signs whatever role the key holds: its profile, the NIP-59 seal and
 # wrap of a key ring, the agent-mailbox envelope, and the NIP-29 topic moderation that
 # the relay and every reader check against the topic's admins anyway.
@@ -331,53 +337,7 @@ class Unopened(ConsoleError):
     it was not given, or uploaded in plaintext. The page tells it apart by this type."""
 
 
-class TopicError(ProfileError):
-    """A topic, key ring or gift wrap that is not well formed, or an action on a topic
-    this key may not take."""
-
-
-# =========================================================== NIP-59 key rings
-def gift_wrap(session: CampaignSession, secret: bytes, recipient: str, kind: int,
-              tags: list, content: str) -> Event:
-    """rumor → seal (13) → wrap (1059), both signed by this session's member key."""
-    stamp = now(session.clock)
-    me = session.pubkey
-    rumor = {"id": event_id(me, stamp, kind, tags, content), "pubkey": me,
-             "created_at": stamp, "kind": kind, "tags": tags, "content": content}
-    conv = nip44.conversation_key(secret, bytes.fromhex(recipient))
-    seal = session.relay.sign(NIP59_SEAL, [], nip44.encrypt(dumps(rumor), conv))
-    return session.relay.sign(GIFT_WRAP, [["p", recipient]],
-                              nip44.encrypt(dumps(seal.to_dict()), conv))
-
-
-def unwrap(wrap: Event, secret: bytes) -> dict:
-    """The rumor inside a gift wrap addressed to `secret`'s key, or `TopicError`."""
-    if wrap.kind != GIFT_WRAP:
-        raise TopicError(f"kind {wrap.kind} is not a gift wrap")
-    try:
-        seal = _verify_event(json.loads(nip44.decrypt(
-            wrap.content, nip44.conversation_key(secret, bytes.fromhex(wrap.pubkey)))))
-        if seal.kind != NIP59_SEAL:
-            raise TopicError(f"the wrap holds kind {seal.kind}, not a seal (13)")
-        rumor = json.loads(nip44.decrypt(
-            seal.content, nip44.conversation_key(secret, bytes.fromhex(seal.pubkey))))
-    except (nip44.Nip44Error, InvalidEvent, json.JSONDecodeError) as exc:
-        raise TopicError(f"the gift wrap does not open: {exc}") from exc
-    if not isinstance(rumor, dict) or set(rumor) != {"id", "pubkey", "created_at", "kind",
-                                                     "tags", "content"}:
-        raise TopicError("the rumor is not an unsigned event")
-    if rumor["pubkey"] != seal.pubkey:
-        raise TopicError("the rumor names another author than the key that sealed it")
-    try:
-        ident = event_id(rumor["pubkey"], rumor["created_at"], rumor["kind"], rumor["tags"],
-                         rumor["content"])
-    except (InvalidEvent, TypeError) as exc:
-        raise TopicError(f"the rumor cannot be hashed: {exc}") from exc
-    if ident != rumor["id"]:
-        raise TopicError("the rumor id is not the hash of the rumor")
-    return rumor
-
-
+# ================================================================= key rings
 def keyring_content(campaign: str, topic: str, name: str, epochs: dict[int, str],
                     current: int, mode: str) -> str:
     return json.dumps({"schema": KEYRING_SCHEMA, "campaign": campaign, "topic": topic,
@@ -385,11 +345,13 @@ def keyring_content(campaign: str, topic: str, name: str, epochs: dict[int, str]
                        "current": current, "mode": mode}, separators=(",", ":"))
 
 
-def parse_keyring(rumor: dict, campaign: str) -> dict:
-    if rumor["kind"] != KEYRING_KIND:
-        raise TopicError(f"kind {rumor['kind']} is not a key ring ({KEYRING_KIND})")
+def parse_keyring(rumor: giftwrap.Rumor, campaign: str) -> dict:
+    """A key ring as the page reads one (web/index.html's `parseKeyring`), from the rumor
+    of an opened gift wrap."""
+    if rumor.kind != KEYRING_KIND:
+        raise TopicError(f"kind {rumor.kind} is not a key ring ({KEYRING_KIND})")
     try:
-        body = json.loads(rumor["content"])
+        body = json.loads(rumor.content)
     except json.JSONDecodeError as exc:
         raise TopicError(f"key ring content is not JSON: {exc}") from exc
     if not isinstance(body, dict) or body.get("schema") != KEYRING_SCHEMA:
@@ -399,20 +361,20 @@ def parse_keyring(rumor: dict, campaign: str) -> dict:
     topic = body.get("topic")
     if not isinstance(topic, str) or not TOPIC_ID.fullmatch(topic):
         raise TopicError(f"key ring topic {topic!r} is not a topic id")
-    if [t[1] for t in rumor["tags"] if t[0] == "h" and len(t) > 1] != [topic]:
+    if rumor.values("h") != [topic]:
         raise TopicError("key ring h tag does not name its topic")
     raw = body.get("epochs")
     epochs: dict[int, str] = {}
     for n, key in (raw.items() if isinstance(raw, dict) else ()):
         if not re.fullmatch(r"[1-9][0-9]*", n) or not isinstance(key, str) \
-                or not _SHA256.fullmatch(key):
+                or not HEX64.fullmatch(key):
             raise TopicError(f"key ring epoch {n!r} is malformed")
         epochs[int(n)] = key
     if not epochs:
         raise TopicError("key ring holds no epoch")
     name = body.get("name") if isinstance(body.get("name"), str) else topic
-    return {"topic": topic, "name": name, "epochs": epochs, "granter": rumor["pubkey"],
-            "created_at": rumor["created_at"], "mode": str(body.get("mode", ""))}
+    return {"topic": topic, "name": name, "epochs": epochs, "granter": rumor.author,
+            "created_at": rumor.created_at, "mode": str(body.get("mode", ""))}
 
 
 @dataclass(frozen=True)
@@ -437,7 +399,7 @@ class TopicState:
 
     def to_dict(self) -> dict:
         """What the page may see. Never a key."""
-        npub = _npub
+        npub = bech32.npub
         return {"topic": self.topic, "name": self.name,
                 "creator": npub(self.creator) if self.creator else None,
                 "admins": sorted(npub(k) for k in self.admins),
@@ -463,7 +425,7 @@ def topic_state(trust: Trust, topic: str, group_events: list[Event], rings: list
                 or e.pubkey not in admins):
             continue
         for tag in e.tags:
-            if len(tag) > 1 and tag[0] == "p" and _SHA256.fullmatch(tag[1]):
+            if len(tag) > 1 and tag[0] == "p" and HEX64.fullmatch(tag[1]):
                 member[tag[1]] = e.kind == PUT_USER
                 role[tag[1]] = role_of(tag) if e.kind == PUT_USER else role.get(tag[1],
                                                                                  "read-write")
@@ -523,7 +485,8 @@ class TopicDesk:
     this key's mailbox, which a write-only grant opens a part of."""
 
     def __init__(self, session: TopicSession, secret: bytes, dropbox: Dropbox | None = None):
-        self.session, self.secret, self.dropbox = session, secret, dropbox
+        self.session, self.dropbox = session, dropbox
+        self._signer = LocalSigner(secret)
         self._rings: list[dict] | None = None
 
     @property
@@ -541,10 +504,10 @@ class TopicDesk:
             out = []
             for wrap in self.session.relay.query_all({"kinds": [GIFT_WRAP], "#p": [self.me]}):
                 try:
-                    rumor = unwrap(wrap, self.secret)
-                    if rumor["kind"] == KEYRING_KIND:
+                    rumor = giftwrap.unwrap(wrap, self._signer)
+                    if rumor.kind == KEYRING_KIND:
                         out.append(parse_keyring(rumor, self.trust.campaign))
-                except TopicError as exc:
+                except (giftwrap.GiftWrapError, TopicError) as exc:
                     self.session.rejected.append((wrap.id, f"gift wrap: {exc}"))
             self._rings = out
         return self._rings
@@ -576,10 +539,11 @@ class TopicDesk:
 
     def _ring(self, recipient: str, state_topic: str, name: str, epochs: dict[int, str],
               current: int, mode: str) -> str:
-        wrap = gift_wrap(self.session, self.secret, recipient, KEYRING_KIND,
-                         [["h", state_topic], ["t", self.trust.campaign]],
-                         keyring_content(self.trust.campaign, state_topic, name, epochs,
-                                         current, mode))
+        wrap = giftwrap.wrap(self._signer, recipient, KEYRING_KIND,
+                             [["h", state_topic], ["t", self.trust.campaign]],
+                             keyring_content(self.trust.campaign, state_topic, name, epochs,
+                                             current, mode),
+                             created_at=now(self.session.clock))
         self.session.relay.publish(wrap)
         self._rings = None
         return wrap.id
@@ -595,7 +559,7 @@ class TopicDesk:
         taken = self.session.relay.query_all({"kinds": [CREATE_GROUP], "#h": [topic]})
         if taken:
             raise TopicError(f"topic {topic!r} already exists (created by "
-                             f"{_npub(order(taken)[0].pubkey)})")
+                             f"{bech32.npub(order(taken)[0].pubkey)})")
         created = self._publish(CREATE_GROUP, [["h", topic], ["private"], ["restricted"],
                                                ["closed"]])
         wrap = self._ring(self.me, topic, name or topic, {1: os.urandom(32).hex()}, 1,
@@ -629,7 +593,7 @@ class TopicDesk:
             part = f"topic:{topic}"
             mail = self.dropbox.grant(member, scope="topic_scoped", parts=[part],
                                       trust="human_gated", read_replies=True)
-            out.update(mode=None, mailbox={"owner": _npub(self.me), "part": part,
+            out.update(mode=None, mailbox={"owner": bech32.npub(self.me), "part": part,
                                            "scope": mail.scope, "trust": mail.trust})
             if member in state.members and state.roles.get(member) != "write-only":
                 out.update(self._rotate(state, remove=member))   # it held keys until now
@@ -660,12 +624,8 @@ class TopicDesk:
             ring = {**state.epochs, n: fresh} if pk == self.me else {n: fresh}
             wraps.append(self._ring(pk, state.topic, state.name, ring, n,
                                     "forward_only" if pk == add else "rotate"))
-        return {"epoch": n, "recipients": [_npub(pk) for pk in sorted(members)],
+        return {"epoch": n, "recipients": [bech32.npub(pk) for pk in sorted(members)],
                 "wraps": wraps}
-
-
-def _npub(pubkey: str) -> str:
-    return bech32.encode(bech32.NPUB, bytes.fromhex(pubkey))
 
 
 _INVITE_NOTE = ("a bearer invite: whoever holds the token joins once. Both links keep it in "
@@ -692,10 +652,6 @@ def _invite_token(trust: Trust, invite: dict, member: str | None, topic: str | N
     declared = cli._as_topic(trust, topic) if topic else trust
     return cli._encode_invite_token(declared, invite["code"], member=member, signer=signer,
                                     expires_at=cli._invite_expiry(invite))
-
-
-def _one_liner(token: str) -> str:
-    return f"uvx --from git+https://github.com/awowIO/crosswire nostr-mailbox join {token}"
 
 
 # ================================================================ the console
@@ -849,7 +805,7 @@ class Console:
             if root._closed:
                 raise Stopping(STOPPING)
             hub = root._hubs.get(self.identity_name)
-            if hub is None or hub.stopped:
+            if hub is None:
                 hub = root._hubs[self.identity_name] = RoomHub(self)
         return hub
 
@@ -1128,7 +1084,7 @@ class Console:
                 "relay_pubkey": trust.relay_pubkey,
                 # a native home's key stays here: its rooms are read by /api/rooms
                 "campaign_key": None if policy["native"] else trust.campaign_key,
-                "keyring": getattr(trust, "keyring", None),
+                "keyring": trust.keyring,
                 "operator_pubkeys": sorted(trust.operator_pubkeys),
                 "lead_pubkeys": sorted(trust.lead_pubkeys),
                 "reviewer_pubkeys": sorted(trust.reviewer_pubkeys)}
@@ -1154,14 +1110,13 @@ class Console:
                 "next": got["next"]}
 
     def sign(self, body: dict) -> dict:
-        from ..cli.commands import ROLE_KINDS, SEAT_BLOB_VERBS
         self._browser_dials("/api/sign")
         trust, ident = self.need_trust(), self.need_identity()
-        kinds = CONSOLE_KINDS | ROLE_KINDS[self.role(trust, ident.pubkey)]
+        kinds = CONSOLE_KINDS | cli.ROLE_KINDS[self.role(trust, ident.pubkey)]
         policy = SignerServer(self.home / "unused.sock", ident.signer(timeout_s=self.timeout_s),
                               allow_kinds=kinds, relay=trust.relay_auth_url or trust.relay,
                               blossom_server=trust.blossom_server,
-                              blossom_verbs=SEAT_BLOB_VERBS)
+                              blossom_verbs=cli.SEAT_BLOB_VERBS)
         # SignerServer's one-request answer, without its socket: the same checks, the
         # same refusals, in the same words.
         answer = policy._answer(dumps({"method": "sign_event", "event": body.get("event")}))
@@ -1233,7 +1188,7 @@ class Console:
                 "max_uses": invite["max_uses"], "expires_at": invite["expires_at"],
                 "web_link": f"{trust.blossom_origin}/{fragment}",
                 "join_url": _join_url(token, topic=topic),
-                "one_liner": _one_liner(token), "note": _INVITE_NOTE}
+                "one_liner": cli.join_one_liner(token), "note": _INVITE_NOTE}
 
     def topic_invite(self, topic: str, body: dict) -> dict:
         """A single-use invite into one topic, for one role: a relay invite (the `nm1_`
@@ -1278,7 +1233,7 @@ class Console:
                 "join_url": _join_url(token, topic=topic, role=role, ticket=ticket),
                 "web_link": f"{trust.blossom_origin}/#join={token}&topic={topic}&role={role}"
                             f"&ticket={ticket}",
-                "one_liner": _one_liner(token),
+                "one_liner": cli.join_one_liner(token),
                 "note": _INVITE_NOTE + ". The ticket rides in the link only: a newcomer who "
                         "joins with the CLI one-liner asks with `topic request-join`, and "
                         "you choose their role when you approve"}
@@ -1290,8 +1245,7 @@ class Console:
 
     def _desk(self, session: TopicSession) -> TopicDesk:
         ident = self.need_identity()
-        dropbox = Dropbox(session, session.signer,
-                          state_path=self.home / "mail" / f"{ident.name}.json",
+        dropbox = Dropbox(session, state_path=self.home / "mail" / f"{ident.name}.json",
                           user_home=Path.home(), profile_home=self.home)
         return TopicDesk(session, self.secret(), dropbox)
 
@@ -1320,13 +1274,13 @@ class Console:
             if terms is None:
                 raise Refused(f"this workstation minted no such ticket for topic {topic!r}")
             if terms["admitted"]:
-                raise Refused(f"this ticket already admitted {_npub(terms['admitted'])}")
+                raise Refused(f"this ticket already admitted {bech32.npub(terms['admitted'])}")
             stamp = now(session.clock)
             if stamp > terms["expires_at"]:
                 raise Refused(f"this ticket expired at {terms['expires_at']} (now {stamp})")
             presenters = {r["pubkey"] for r in state.requests if r["ticket"] == ticket}
             if pubkey not in presenters:
-                raise Refused(f"no pending join request from {_npub(pubkey)} presents this "
+                raise Refused(f"no pending join request from {bech32.npub(pubkey)} presents this "
                               "ticket")
             if len(presenters) > 1:
                 raise Refused(f"{len(presenters)} keys present this ticket, so it admits none "
@@ -1338,7 +1292,7 @@ class Console:
             granted = desk.grant(topic, pubkey, terms["history"] or "", terms["role"])
             terms.update(admitted=pubkey, admitted_at=stamp)
             self._book_save(topic, book)
-        return {**granted, "ticket": "admitted", "member": _npub(pubkey)}
+        return {**granted, "ticket": "admitted", "member": bech32.npub(pubkey)}
 
     def topic_revoke(self, body: dict) -> dict:
         with self.session() as session:
@@ -1418,8 +1372,6 @@ class Console:
     def _stamped(self, asked) -> dict:
         """The `meta` a page's post carries: what it said (checked as the wire checks it),
         with this machine's name and seat owner when it said none. None or {} is no meta."""
-        from ..storage import identity as idmod
-        from ..storage import origin
         meta = normalize_meta(asked)
         if not meta or origin.suppressed():
             return {}
@@ -1427,8 +1379,7 @@ class Console:
         if "machine" not in meta and "machine" in keep and (machine := origin.machine()):
             meta["machine"] = machine
         if "owner" not in meta and "owner" in keep:
-            saved_owner = (idmod.display_name(self.identity_name, base=self.home)
-                           if self.home else None)
+            saved_owner = display_name(self.identity_name, base=self.home)
             if owner := origin.owner_of(saved=saved_owner):
                 meta["owner"] = owner
         return meta
@@ -1510,7 +1461,7 @@ def _message_row(message: Message, label) -> dict:
     gives, plus who signed it as this home names them (`mcp._labels`: a persona of this
     home, else the npub; never a name a peer gave itself)."""
     return {**message.provenance(), "id": message.id, "topic": BUS, "author": message.author,
-            "npub": _npub(message.author), "from": label(message.author),
+            "npub": bech32.npub(message.author), "from": label(message.author),
             "created_at": message.created_at, "at_iso": iso(message.created_at),
             "kind": message.kind, "subject": message.subject, "body": message.body,
             "refs": list(message.refs), "reply_to": message.reply_to, "key": message.key,
@@ -1746,7 +1697,7 @@ class RoomHub:
                 with contextlib.closing(backend.changes(BUS)) as passes:
                     for _ in passes:
                         messages, acks = backend.journal(BUS)
-                        if self._rotated(room, session):
+                        if session.rekeyed(room.rejected):
                             messages, acks = backend.journal(BUS)
                         self._passed(room, session, [_message_row(m, label) for m in messages],
                                      [_ack_row(e, got, label) for e, got in acks])
@@ -1754,18 +1705,6 @@ class RoomHub:
             with self.cond:
                 self._sessions.discard(session)
                 room.notices += [n for n in session.relay.notices if n not in room.notices]
-
-    @staticmethod
-    def _rotated(room: _Room, session: CampaignSession) -> bool:
-        """A pass that met records it could not admit, on a topic with an epoch keyring,
-        fetches the keys delivered since it connected (a rotation may have made them),
-        and is read again: True. The watcher of `crosswire mcp` does the same."""
-        fresh = [ident for ident, _ in session.rejected if ident not in room.rejected]
-        if not fresh or session.keyring is None:
-            return False
-        session.rejected.clear()
-        session.sync_keyring()
-        return True
 
     def _passed(self, room: _Room, session: CampaignSession, rows: list[dict],
                 acks: list[dict]) -> None:
@@ -1858,7 +1797,7 @@ class RoomHub:
         label = mcp._labels(self.call)
 
         def signed(event: Event) -> dict:
-            return {"event_id": event.id, "author": event.pubkey, "npub": _npub(event.pubkey),
+            return {"event_id": event.id, "author": event.pubkey, "npub": bech32.npub(event.pubkey),
                     "from": label(event.pubkey), "created_at": event.created_at}
 
         with self._backend(room_id) as (_, _seat, session):
@@ -1924,7 +1863,7 @@ class RoomHub:
 
             def person(pubkey: str, **said) -> dict:
                 named = [r for r in mcp._roles(trust, pubkey) if r != "member"]
-                return {"pubkey": pubkey, "npub": _npub(pubkey), "from": label(pubkey),
+                return {"pubkey": pubkey, "npub": bech32.npub(pubkey), "from": label(pubkey),
                         "you": pubkey == me, "campaign_roles": named, **said}
 
             out: dict = {"room": room_id, "org": trust.campaign, "read_at": int(time.time()),
@@ -1945,7 +1884,7 @@ class RoomHub:
                              creator=bool(made) and pk == made.pubkey)
                       for pk, role in sorted(roles.items(),
                                              key=lambda item: (item[0] not in admins, item[0]))]
-            requests = [{"id": event.id, "pubkey": event.pubkey, "npub": _npub(event.pubkey),
+            requests = [{"id": event.id, "pubkey": event.pubkey, "npub": bech32.npub(event.pubkey),
                          "from": label(event.pubkey), "created_at": event.created_at,
                          "reason_as_written": event.content}
                         for event in topic.requests()]
@@ -2298,8 +2237,6 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.FORBIDDEN, exc)
         except ConsoleError as exc:
             self._error(exc.status, exc)
-        except (IdentityError, ProfileError) as exc:
-            self._error(HTTPStatus.BAD_REQUEST, exc)
         except (RelayError, BlossomError) as exc:
             self._error(HTTPStatus.BAD_GATEWAY, exc)
         except NostrError as exc:
@@ -2367,7 +2304,7 @@ class _Handler(BaseHTTPRequestHandler):
                         ConsoleError(f"a sign-in code is spent with POST {SESSION_PATH}"))
         elif where == "/api/blob" or topic:
             def blob(c: Console) -> None:
-                if not _SHA256.fullmatch(sha256):
+                if not HEX64.fullmatch(sha256):
                     raise ConsoleError(f"{sha256!r} is not a sha256 in lowercase hex")
                 data, epoch = c.blob_get(sha256, topic.group(1) if topic else None)
                 opened = {} if epoch is None else {"X-NM-Epoch": str(epoch)}
@@ -2521,7 +2458,7 @@ def serve(args) -> dict:
     """`nostr-mailbox ui`: serve until Ctrl-C. Prints one JSON line when it is up."""
     console = Console(base=args.home, identity=args.identity, trust_path=args.trust,
                       timeout_s=args.timeout_seconds,
-                      allow_pair=transport.enabled(ALLOW_PAIR_ENV, args.allow_pair))
+                      allow_pair=switches.enabled(ALLOW_PAIR_ENV, args.allow_pair))
     server = ConsoleServer(console, host=args.host, port=args.port).start()
     ident = console.identity()
     link = server.sign_in_url()
@@ -2560,36 +2497,3 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="let a signed-in browser read /api/pair, the URL that carries "
                              f"this home's MCP bearer (or {ALLOW_PAIR_ENV}=1; off by default: "
                              "that bearer acts as any persona of this home)")
-
-
-def main(argv: list[str] | None = None) -> int:
-    """`python -m nostr_mailbox.console.server`: the same as `nostr-mailbox ui`."""
-    from ..cli.commands import IDENTITY_ENV, TRUST_ENV, _patience
-    ap = argparse.ArgumentParser(prog="python -m nostr_mailbox.console.server", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--trust", default=os.environ.get(TRUST_ENV))
-    ap.add_argument("--identity", default=os.environ.get(IDENTITY_ENV) or DEFAULT_NAME)
-    ap.add_argument("--home", default=None)
-    ap.add_argument("--timeout-seconds", type=_patience, default=DEFAULT_WAIT_S)
-    add_arguments(ap)
-    args = ap.parse_args(argv)
-    try:
-        print(json.dumps(serve(args)))
-    except NostrError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except OSError as exc:              # the port is taken, the page is missing
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-__all__ = ["AUTH_KIND", "BLOSSOM_AUTH_KIND", "CONSOLE_KINDS", "Console", "ConsoleServer",
-           "GRANT_MODES", "INVITE_CLAIM_KIND", "KEYRING_KIND", "NotSignedIn", "ROLES", "RoomHub",
-           "Stopping",
-           "TopicDesk",
-           "TopicSession", "TopicState", "gift_wrap", "parse_keyring", "role_of", "serve",
-           "ticket_digest", "topic_state", "unwrap"]

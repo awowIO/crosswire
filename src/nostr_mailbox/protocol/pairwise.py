@@ -39,7 +39,8 @@ import secrets
 from dataclasses import dataclass
 
 from ..crypto import nip44
-from ..crypto.event import Event, InvalidEvent, NostrError, dumps, unsigned, verify_event
+from ..crypto.event import HEX64, Event, InvalidEvent, dumps, unsigned, verify_event
+from ..errors import NostrError
 from ..storage.identity import Signer, pairwise_key
 
 ENVELOPE, RECEIPT, SEAL, SEAT_CERT = 4410, 4411, 4412, 34410
@@ -48,7 +49,6 @@ RECEIPT_STATUSES = ("received", "resolved", "declined")
 THREAD_DOMAIN = b"agent-mailbox/thread/v1"
 PERSON = "person"                       # the label of a seal the sender signed itself
 _PART = re.compile(r"^(inbox|bus|topic:[a-z0-9][a-z0-9._-]*)$")
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _LABEL_BAD = re.compile(r"[^a-z0-9._-]+")
 
@@ -105,7 +105,7 @@ def route_of(event: Event) -> Route:
             raise EnvelopeError(f"envelope tag {name!r} must appear once and be well formed")
         return values[0]
 
-    owner, reader = one("mbx", _HEX64), one("p", _HEX64)
+    owner, reader = one("mbx", HEX64), one("p", HEX64)
     part, thread, msg = one("part", _PART), one("thread", _HEX32), one("msg", _HEX32)
     replies = event.values("reply_to")
     if len(replies) > 1 or (replies and not _HEX32.fullmatch(replies[0])):
@@ -113,7 +113,7 @@ def route_of(event: Event) -> Route:
     if event.kind == RECEIPT and not replies:
         raise EnvelopeError("a receipt answers one message: it never opens a thread")
     openers = [t for t in event.tags if t[0] == "opener"]
-    if (len(openers) != 1 or len(openers[0]) != 3 or not _HEX64.fullmatch(openers[0][1])
+    if (len(openers) != 1 or len(openers[0]) != 3 or not HEX64.fullmatch(openers[0][1])
             or not _HEX32.fullmatch(openers[0][2])):
         raise EnvelopeError("an envelope carries one thread commitment [opener, pk, nonce]")
     opener, nonce = openers[0][1], openers[0][2]
@@ -233,7 +233,7 @@ def check_content(event: Event, content) -> None:
         ok = (isinstance(att, dict) and set(att) == {"dest", "bytes", "sha256", "blob", "key"}
               and isinstance(att["dest"], str) and att["dest"] and "\x00" not in att["dest"]
               and type(att["bytes"]) is int and att["bytes"] > 0
-              and all(isinstance(att[k], str) and _HEX64.fullmatch(att[k])
+              and all(isinstance(att[k], str) and HEX64.fullmatch(att[k])
                       for k in ("sha256", "blob", "key")))
         if not ok or att["blob"] not in blobs:
             raise EnvelopeError("an attachment entry is malformed or names a blob the "

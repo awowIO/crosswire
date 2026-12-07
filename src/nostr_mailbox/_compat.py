@@ -25,13 +25,13 @@ PACKAGE = __name__.rpartition(".")[0]
 MOVED = {
     "bech32": "crypto.bech32",
     "event": "crypto.event",
-    "giftwrap": "crypto.giftwrap",
     "nip44": "crypto.nip44",
     "secp256k1": "crypto.secp256k1",
     "acl": "protocol.acl",
     "backend": "protocol.backend",
     "blossom": "protocol.blossom",
     "bridge": "protocol.bridge",
+    "giftwrap": "protocol.giftwrap",
     "groups": "protocol.groups",
     "keyring": "protocol.keyring",
     "mailbox": "protocol.mailbox",
@@ -46,12 +46,10 @@ MOVED = {
     "spool": "storage.spool",
     "telemetry": "storage.telemetry",
     "vault": "storage.vault",
-    "watcher": "storage.watcher",
     "mcp_http": "mcp.http",
     "mcp_oauth": "mcp.oauth",
+    "watcher": "mcp.watcher",
     "ui": "console.server",
-    "_serve": "console._serve",
-    "output": "cli.output",
     "selfhost": "cli.selfhost",
     "loopback": "testing.loopback",
 }
@@ -138,6 +136,6 @@ def stand_for(package: str, main: str) -> None:
     """Make `package` (a subpackage that was one module) stand for its submodule `main`:
     `nostr_mailbox.cli.main`, `cli.build_parser` and a monkeypatch of `cli._trust` all
     reach `nostr_mailbox.cli.commands`. `main` is imported on the first such name, never
-    before, so importing a sibling (`cli.output`) loads nothing else."""
+    before, so importing a sibling (`cli.selfhost`) loads nothing else."""
     _STANDS_FOR[package] = main
     sys.modules[package].__class__ = _StandIn

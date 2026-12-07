@@ -32,15 +32,16 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from ..cli.output import PEER
 from ..crypto import bech32, nip44
-from ..crypto.event import DEFAULT_WAIT_S, Clock, Event, NostrError, now, supersedes
+from ..crypto.event import DEFAULT_WAIT_S, HEX64, Clock, Event, now, supersedes
+from ..errors import NostrError
+from ..output import PEER
 from ..storage import origin
 from ..storage.identity import Signer
 from ..storage.profile import (
@@ -81,11 +82,10 @@ URGENCIES = ("fyi", "action", "blocker")
 # The kinds that ask for action when their author set no urgency.
 ACTION_KINDS = ("handoff", "question", "alert")
 _MESSAGE_KIND = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")          # the mailbox wire's rule
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # What a post may name as reply_to: a whole event id or a prefix of at least 8 hex digits,
 # resolved against the channel before anything is signed (`resolve_reply`).
 REPLY_REF = re.compile(r"^[0-9a-f]{8,64}$")
-# The mailbox skill's compaction tripwire (its rule 2.5): a target holding this many
+# The mailbox skill's compaction tripwire: a target holding this many
 # unhandled pointers, or one this old, is due for one coherent sweep.
 COMPACTION_MAX_ITEMS = 5
 COMPACTION_MAX_AGE_HOURS = 48.0
@@ -219,7 +219,7 @@ class Message:
             raise ProfileError("a message needs a body")
         if not isinstance(self.kind, str) or not _MESSAGE_KIND.fullmatch(self.kind):
             raise ProfileError(f"message kind {self.kind!r} must match {_MESSAGE_KIND.pattern}")
-        if self.reply_to is not None and not _HEX64.fullmatch(self.reply_to):
+        if self.reply_to is not None and not HEX64.fullmatch(self.reply_to):
             raise ProfileError("reply_to is the id of the message answered")
         object.__setattr__(self, "to", normalize_to(self.to))
         if self.urgency is not None and self.urgency not in URGENCIES:
@@ -309,7 +309,7 @@ class Relevance:
     @cached_property
     def names(self) -> frozenset[str]:
         """What a `to` entry may say to name this seat, lowercased."""
-        npub = bech32.encode(bech32.NPUB, bytes.fromhex(self.pubkey))
+        npub = bech32.npub(self.pubkey)
         names = {self.seat.lower(), npub, self.pubkey}
         if self.harness:
             names.add(self.harness.lower())
@@ -326,7 +326,7 @@ class Relevance:
 
     def keeps(self, message: Message, own: frozenset[str] | set[str]) -> bool:
         """`own`: the canonical ids of the messages this session wrote on the channel
-        (`NostrRelayChannelBackend.own`)."""
+        (`own_ids`)."""
         if self.kinds is not None and message.kind not in self.kinds:
             return False
         if not self.for_me:
@@ -338,18 +338,16 @@ class Relevance:
 
 def own_ids(signed: Iterable[Message], session_id: str | None) -> frozenset[str]:
     """Which of the messages this key signed are a reader's own: every one when the
-    reader has no session, else those naming its session or none
-    (`NostrRelayChannelBackend.own`)."""
+    reader has no session, else those naming its session or none."""
     return frozenset(m.id for m in signed
                      if session_id is None or m.session_id in (None, session_id))
 
 
-def kept(unsettled: Iterable[Message], own: frozenset[str], keep: Relevance | None, *,
-         deliver_own: bool = False) -> list[Message]:
-    """A reader's pending messages: the unsettled ones that are not its own (unless
-    `deliver_own`), and that `keep` keeps."""
-    return [m for m in unsettled if (deliver_own or m.id not in own)
-            and (keep is None or keep.keeps(m, own))]
+def kept(unsettled: Iterable[Message], own: frozenset[str], keep: Relevance | None
+         ) -> list[Message]:
+    """A reader's pending messages: the unsettled ones that are not its own, and that
+    `keep` keeps."""
+    return [m for m in unsettled if m.id not in own and (keep is None or keep.keeps(m, own))]
 
 
 @dataclass(frozen=True)
@@ -421,7 +419,6 @@ class CampaignSession:
                     trust.keyring, trust.campaign, trust.relay_auth_url or trust.relay):
                 raise ProfileError("keyring does not belong to this topic, campaign and relay")
         self.keyring, self.sync_keys = keyring, sync_keys
-        self.key_sync: dict | None = None
         self.relay = RelayClient(trust.relay, signer, timeout_s=timeout_s,
                                  allow_cleartext=trust.allow_cleartext, clock=clock,
                                  auth_url=trust.relay_auth_url, vpn_only=trust.vpn_only,
@@ -452,11 +449,21 @@ class CampaignSession:
         """Merge the epoch keys delivered to this key, and load the ring."""
         if self.keyring is None:
             raise ProfileError("this campaign has no epoch keyring")
-        self.key_sync = keyrings.sync(self.relay, self.signer, self.declared, self.keyring)
-        self.rejected += [(r["id"], f"epoch keys: {r['reason']}")
-                          for r in self.key_sync["rejected"]]
+        synced = keyrings.sync(self.relay, self.signer, self.declared, self.keyring)
+        self.rejected += [(r["id"], f"epoch keys: {r['reason']}") for r in synced["rejected"]]
         self._load_ring()
-        return self.key_sync
+        return synced
+
+    def rekeyed(self, known: Collection[str]) -> bool:
+        """For a reader that stays connected: a pass that met records it could not admit
+        (ids not in `known`, what it has already reported), on a topic with an epoch
+        keyring, fetches the keys delivered since it connected (a rotation may have made
+        them). True when it did, and the pass is to be read again."""
+        if self.keyring is None or all(ident in known for ident, _ in self.rejected):
+            return False
+        self.rejected.clear()
+        self.sync_keyring()
+        return True
 
     def close(self) -> None:
         self.relay.close()
@@ -924,13 +931,11 @@ class NostrRelayChannelBackend:
     """`ChannelBackend` over a private, invite-gated Nostr relay."""
     name = "nostr-relay"
 
-    def __init__(self, session: CampaignSession, *, deliver_own: bool = False,
-                 session_id: str | None = None):
+    def __init__(self, session: CampaignSession, *, session_id: str | None = None):
         """`session_id`: the session this reader is. With one, only this key's messages
         from that session (or that name none) are its own; another session's, signed
         with the same key, reach it as a peer's do."""
-        self.session, self.deliver_own = session, deliver_own
-        self.session_id = session_id
+        self.session, self.session_id = session, session_id
 
     @property
     def _trust(self) -> Trust:
@@ -984,7 +989,7 @@ class NostrRelayChannelBackend:
             ids = self.session.blobs().download(got["manifest_sha256"]).decode().split("\n")
             ids = [i for i in ids if i]
         if (len(ids) != got["count"] or len(set(ids)) != len(ids)
-                or not all(_HEX64.fullmatch(i) for i in ids)
+                or not all(HEX64.fullmatch(i) for i in ids)
                 or hashlib.sha256("\n".join(ids).encode()).hexdigest() != got["manifest_sha256"]):
             raise ProfileError("seal manifest does not match its own count and digest")
         return ids
@@ -1135,14 +1140,7 @@ class NostrRelayChannelBackend:
                  keep: Relevance | None = None) -> list[Message]:
         unsettled, signed = self._unsettled(topic, seat, after)
         own = own_ids(signed, self.session_id)
-        return kept(unsettled, own, keep, deliver_own=self.deliver_own)
-
-    def own(self, message: Message) -> bool:
-        """Did this session write `message`? Its key signed it and, when this reader
-        has a session, it names that session or none."""
-        if message.author != self.session.pubkey:
-            return False
-        return self.session_id is None or message.session_id in (None, self.session_id)
+        return kept(unsettled, own, keep)
 
     def resolve_reply(self, topic: str, ref: str) -> str:
         """The event id `ref` names on `topic`: a whole id, or a prefix of at least 8 hex
@@ -1171,13 +1169,6 @@ class NostrRelayChannelBackend:
         raise ReplyNotFound(f"reply_to {ref[:16]}{'…' if len(ref) > 16 else ''} is no "
                             f"message on {topic!r}{hint}. Nothing was sent", candidates=near)
 
-    def pending(self, topic: str, seat: str, *, keep: Relevance | None = None
-                ) -> list[Message]:
-        """What `watch` would return at once: the messages on `topic` that `seat` has
-        not settled, oldest first, those `keep` keeps."""
-        slug(seat, "seat")
-        return self._pending(topic, seat, keep=keep)
-
     def watch(self, topic: str, seat: str, *, wait_s: float,
               after: str | None = None, keep: Relevance | None = None) -> list[Message]:
         """Messages on `topic` that `seat` has not settled, oldest first. With none
@@ -1202,24 +1193,13 @@ class NostrRelayChannelBackend:
                 pending = self._pending(topic, seat, after, keep)
         return pending
 
-    def follow(self, topic: str, seat: str, *, keep: Relevance | None = None,
-               deadline: float | None = None) -> Iterator[list[Message]]:
-        """`pending`, now and again after every message or ack that lands on `topic`
-        (so a settlement shows as soon as it is made), until `deadline` (a
-        `time.monotonic()` instant; None: for as long as the connection lives). Events
-        that land together are read as one change. The live subscription opens before
-        the first read, so nothing lands unseen between the two."""
-        with contextlib.closing(self.tail(topic, seat, deadline=deadline)) as passes:
-            for unsettled, signed in passes:
-                yield kept(unsettled, own_ids(signed, self.session_id), keep,
-                           deliver_own=self.deliver_own)
-
     def tail(self, topic: str, seat: str, *, deadline: float | None = None
              ) -> Iterator[tuple[list[Message], list[Message]]]:
-        """`follow` before any reader's filter: each pass is what `seat` has not settled
-        on `topic` (this key's own messages among it) and every message this key signed
-        there, so that one live subscription serves readers of several sessions, each
-        taking its own (`own_ids`) and what it keeps (`kept`)."""
+        """`changes`, read before any reader's filter: each pass is what `seat` has not
+        settled on `topic` (this key's own messages among it) and every message this key
+        signed there, so that one live subscription serves readers of several sessions,
+        each taking its own (`own_ids`) and what it keeps (`kept`). A settlement shows as
+        soon as it is made."""
         slug(seat, "seat")
         with contextlib.closing(self.changes(topic, deadline=deadline)) as passes:
             for _ in passes:

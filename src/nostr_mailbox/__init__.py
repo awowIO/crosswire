@@ -6,24 +6,27 @@ library only, so it runs wherever Python 3.12 does; `nostr-mailbox[nostr]` adds
 libsecp256k1 for constant-time signing.
 
     crypto/    secp256k1 (BIP-340 Schnorr), nip44 (NIP-44 v2 conversation keys and
-               cipher), bech32 (NIP-19 npub/nsec), event (NIP-01, verify_event),
-               giftwrap (NIP-59 rumor, seal, gift wrap)
+               cipher), bech32 (NIP-19 npub/nsec), event (NIP-01, verify_event)
     protocol/  ws (RFC 6455), transport, relay (RelayClient: NIP-42 AUTH, NIP-43
                invites, NIP-11; RelayAdmin), groups (NIP-29 topics), keyring (topic
-               epoch keys), pairwise (envelopes, seat certs), acl (grants, invites),
-               mailbox (personal dropboxes), backend (CampaignSession, the
-               ChannelBackend protocol), blossom (blobs), bridge (handoff files,
-               adopted directives)
+               epoch keys), giftwrap (NIP-59 rumor, seal, gift wrap), pairwise
+               (envelopes, seat certs), acl (grants, invites), mailbox (personal
+               dropboxes), backend (CampaignSession, the ChannelBackend protocol),
+               blossom (blobs), bridge (handoff files, adopted directives)
     storage/   vault (OS keychain sealing), identity (keys and signers), profile
                (campaign kinds, Trust, epoch keys), origin (where a post was written),
-               spool (a seat's pending headers), watcher, telemetry, _files (0600/0700)
+               spool (a seat's pending headers), telemetry, _files (0600/0700)
     mcp/       server (the mailbox_* tools over stdio), http (Streamable HTTP, SSE,
-               OpenAPI), oauth (sign-in as a Persona)
+               OpenAPI), oauth (sign-in as a Persona), watcher (the server's live
+               subscriptions, which keep the spool current)
     console/   server (the local Web Console) and the page it serves (web/)
     cli/       commands (`nostr-mailbox …` / `crosswire …`), selfhost (`relay init` and
-               the Compose stack it writes, stack/), output (peer text made safe to show)
+               the Compose stack it writes, stack/)
     testing/   loopback: an in-process relay and blob server for offline witnesses
     errors     NostrError, the root of every error raised on purpose
+    output     peer-controlled text made safe to show; signed bytes stay intact
+    switches   policy switches read from the environment, 0 or 1 and nothing else
+    _serve     the accept loop of the small in-process servers (signer socket, loopback)
 
 Each public name below loads its module on first use: `import nostr_mailbox` costs
 nothing, and `crosswire spool`, which a harness hook runs after every tool call, loads
@@ -41,7 +44,6 @@ _compat.install()
 _EXPORTS = {
     "errors": ("NostrError",),
     "crypto.event": ("Event", "InvalidEvent", "kind_class", "verify_event"),
-    "crypto.giftwrap": ("GiftWrapError", "Rumor"),
     "protocol.acl": ("AclError", "Grant"),
     "protocol.backend": (
         "BUS", "INBOX", "CampaignSession", "ChannelBackend", "IdempotencyConflict", "Message",
@@ -49,6 +51,7 @@ _EXPORTS = {
         "StaleRecord", "TopicSealed", "UnknownMessage"),
     "protocol.blossom": ("Blob", "BlossomClient", "BlossomError", "DigestMismatch"),
     "protocol.bridge": ("BridgeError", "adopt_directive", "deliver_handoff"),
+    "protocol.giftwrap": ("GiftWrapError", "Rumor"),
     "protocol.groups": ("Topic", "TopicError"),
     "protocol.keyring": ("KeyRing", "KeyRingError"),
     "protocol.mailbox": ("Dropbox", "MailError"),

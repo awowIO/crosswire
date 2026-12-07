@@ -39,10 +39,10 @@ from urllib.parse import urlsplit
 
 from ..crypto.event import (
     DEFAULT_WAIT_S,
+    HEX64,
     Clock,
     Event,
     InvalidEvent,
-    NostrError,
     check_wire_shape,
     dumps,
     matches,
@@ -51,6 +51,7 @@ from ..crypto.event import (
     unsigned,
     verify_event,
 )
+from ..errors import NostrError
 from ..storage.identity import AUTH_KIND, Signer
 from . import transport, ws
 
@@ -79,7 +80,6 @@ NIP11_ACCEPT = "application/nostr+json"
 # What `["EVENT", <event>]` adds to the serialized event: the part of a relay's
 # max_message_length an event itself cannot use.
 EVENT_ENVELOPE_BYTES = len(dumps(["EVENT", {}]).encode()) - len(dumps({}).encode())
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class RelayError(NostrError):
@@ -214,7 +214,7 @@ def fetch_info(url: str, *, timeout_s: float = DEFAULT_WAIT_S,
                      membership_required=limits.get("membership_required") is True,
                      max_limit=count("max_limit"),
                      max_message_length=count("max_message_length"),
-                     self_pubkey=own if isinstance(own, str) and _HEX64.fullmatch(own) else None,
+                     self_pubkey=own if isinstance(own, str) and HEX64.fullmatch(own) else None,
                      supported_nips=tuple(n for n in nips if type(n) is int)
                      if isinstance(nips, list) else (),
                      software=text("software"), version=text("version"))
@@ -354,7 +354,8 @@ class RelayClient:
         # Verified events, in two generations: what the read in progress has touched
         # and what the read before it did. A seat that polls a topic re-reads it whole,
         # and this is what keeps each poll from paying one signature check per event of
-        # history. It never holds more than the last two reads brought down.
+        # history. Each read (`query_all`) retires the older generation; a connection
+        # that only listens live keeps what it admitted until it closes.
         self._verified: dict[str, Event] = {}
         self._verified_before: dict[str, Event] = {}
         self._challenge: str | None = None
@@ -570,9 +571,9 @@ class RelayClient:
 
     # -------------------------------------------------------------------- protocol
     def sign(self, kind: int, tags, content: str, *, created_at: int | None = None) -> Event:
-        """An event signed by this connection's key. Every signer hands back a checked
-        signature (a local one verifies what it produced, an outside one is verified
-        on return), so the event is remembered as verified for when the relay echoes it."""
+        """An event signed by this connection's key, remembered as verified for when the
+        relay echoes it: a local signer made the signature itself, and what an outside
+        signer returns is verified before it is accepted (`identity.accept_signed`)."""
         stamp = now(self.clock) if created_at is None else created_at
         event = self.signer.sign_event(unsigned(kind, tags, content, stamp))
         self._verified[event.id] = event

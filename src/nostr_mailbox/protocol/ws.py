@@ -26,7 +26,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from ..crypto.event import NostrError
+from ..errors import NostrError
 from . import transport
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -65,12 +65,16 @@ def _accept_key(key: str) -> str:
     return base64.b64encode(hashlib.sha1((key + _GUID).encode()).digest()).decode()
 
 
-def is_loopback(host: str) -> bool:
-    if host == "localhost":
+def is_loopback(host: str | None) -> bool:
+    """`localhost`, or a loopback address. A DNS name is never assumed to be loopback,
+    and neither is no host at all."""
+    if not host:
+        return False
+    if host.lower() == "localhost":
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
-    except ValueError:                  # a DNS name is never assumed to be loopback
+    except ValueError:
         return False
 
 

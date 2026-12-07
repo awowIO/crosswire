@@ -9,7 +9,7 @@ digest, and the server's answer must name it too.
 
 Authorization is a signed kind-24242 event, sent as `Authorization: Nostr <token>`
 where the token is the event as unpadded base64url (the encoding of a JWT segment). It
-names the verb, the blob's hash, an expiry `auth_ttl_s` seconds ahead, and the server
+names the verb, the blob's hash, an expiry `AUTH_TTL_S` seconds ahead, and the server
 it is for: a `server` tag carrying the blob server's public `host[:port]`. The relay's
 own Blossom refuses a token that does not name it, so a token signed for one server is
 no use on another. A content hash is not a secret: the server has to check who is
@@ -22,7 +22,6 @@ import hashlib
 import http.client
 import json
 import os
-import re
 import shutil
 import tempfile
 import time
@@ -30,7 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from ..crypto.event import Clock, NostrError, dumps, now, unsigned
+from ..crypto.event import HEX64, Clock, dumps, now, unsigned
+from ..errors import NostrError
 from ..storage.identity import BLOSSOM_AUTH_KIND, Signer
 from . import transport
 from .relay import DEFAULT_WAIT_S, MAX_MESSAGE_BYTES
@@ -42,12 +42,10 @@ AUTH_TTL_S = 120
 # The most one blob may be: the relay's own `blossom.maxBlobBytes` (100 MiB, the pinned
 # release's default, which deploy/nostr-relay/relay.yaml ships). A server that sends
 # more than it could have stored is refused instead of read into memory or onto disk.
-# A campaign on a server with another limit passes its own `max_blob_bytes`.
 MAX_BLOB_BYTES = 104_857_600
 # A server's answer about a blob (its descriptor) is one small JSON object: it gets the
 # room one relay message has (relay.MAX_MESSAGE_BYTES), as the NIP-11 document does.
 MAX_ANSWER_BYTES = MAX_MESSAGE_BYTES
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class BlossomError(NostrError):
@@ -80,7 +78,7 @@ def sha256_file(path: str | Path) -> tuple[str, int]:
 
 class BlossomClient:
     def __init__(self, origin: str, signer: Signer, *, server: str | None = None,
-                 timeout_s: float = DEFAULT_WAIT_S, auth_ttl_s: int = AUTH_TTL_S,
+                 timeout_s: float = DEFAULT_WAIT_S,
                  allow_cleartext: bool = False, clock: Clock = time.time,
                  max_blob_bytes: int = MAX_BLOB_BYTES, vpn_only: bool = False):
         """`origin` is where requests go. `server` is the `host[:port]` the blob server
@@ -107,7 +105,7 @@ class BlossomClient:
         self.origin = f"{parts.scheme}://{parts.netloc}"
         self.server = server or parts.netloc
         self._parts, self.signer = parts, signer
-        self.timeout_s, self.auth_ttl_s, self.clock = timeout_s, auth_ttl_s, clock
+        self.timeout_s, self.clock = timeout_s, clock
         self.max_blob_bytes = max_blob_bytes
         self.vpn_only = vpn_only
         self.loopback_only = parts.scheme == "http" and not allow_cleartext
@@ -122,7 +120,7 @@ class BlossomClient:
         stamp = now(self.clock)
         event = self.signer.sign_event(unsigned(
             BLOSSOM_AUTH_KIND,
-            [["t", verb], ["x", sha256], ["expiration", str(stamp + self.auth_ttl_s)],
+            [["t", verb], ["x", sha256], ["expiration", str(stamp + AUTH_TTL_S)],
              ["server", self.server]],
             f"{verb} {sha256}", stamp))
         token = base64.urlsafe_b64encode(dumps(event.to_dict()).encode()).rstrip(b"=")
@@ -273,5 +271,5 @@ class BlossomClient:
 
     @staticmethod
     def _check(sha256: str) -> None:
-        if not _SHA256.fullmatch(sha256):
+        if not HEX64.fullmatch(sha256):
             raise BlossomError(f"{sha256!r} is not a sha256 in lowercase hex")

@@ -49,7 +49,6 @@ a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: un
 code, .mono, pre, kbd { font-family: var(--mono); font-size: 0.92em; }
 time, .chip, .kv dd, .num, .pill, .count, .badge, .stat strong, .links td > code { font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); } .small { font-size: 11px; }
-.hair { border: 1px solid var(--line); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* Masthead: the X mark and the wordmark as one lockup. The mark is drawn to the
@@ -71,13 +70,12 @@ time, .chip, .kv dd, .num, .pill, .count, .badge, .stat strong, .links td > code
 .pill { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font: 11px/1.4 var(--mono); color: var(--ink); background: var(--soft); white-space: nowrap; }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
 .dot.ready { background: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 22%, transparent); }
-.dot.connecting, .dot.offline { background: var(--amber); } .dot.failed, .dot.closed { background: var(--red); }
-/* Compact signed-in counters. */
+.dot.connecting, .dot.offline { background: var(--amber); } .dot.failed { background: var(--red); }
+/* The landing's overview tiles. */
 .overview { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-block: 12px; border-bottom: 1px solid var(--line); }
 .stat { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .stat strong { font: 600 14px/1.4 var(--mono); }
 .stat span { color: var(--muted); font-size: 11px; }
-.stat.warning strong { color: var(--amber); } .stat.good strong { color: var(--green); }
 
 /* The workspace: one calm room viewer the size of the window. The header stays put;
    only the room list, the stream and the side rail scroll, each on its own. Every grid
@@ -283,9 +281,6 @@ details.menu > summary { cursor: pointer; }
 .card p { margin: 6px 0 10px; }
 .section-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 20px 0 8px; flex-wrap: wrap; }
 .section-title h3 { font-family: var(--mono); font-size: 10px; font-weight: 550; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
-.topic-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-bottom: 6px; }
-.topic-head .grow { flex: 1 1 260px; min-width: 0; }
-.topic-head h2 { font-size: 17px; letter-spacing: -0.4px; margin-bottom: 5px; overflow-wrap: anywhere; }
 .tabs { display: flex; gap: 24px; flex-wrap: wrap; border-bottom: 1px solid var(--line); margin: 8px 0 16px; }
 .tab { all: unset; cursor: pointer; padding: 11px 0; font-size: 13px; font-weight: 550; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
 .tab:hover { color: var(--ink); }
@@ -296,7 +291,6 @@ details.menu > summary { cursor: pointer; }
 .badge.amber { background: color-mix(in srgb, var(--amber) 11%, var(--panel)); color: var(--amber); }
 .badge.plum { background: color-mix(in srgb, var(--red) 10%, var(--panel)); color: var(--red); }
 .badge.violet { background: color-mix(in srgb, var(--violet) 11%, var(--panel)); color: var(--violet); }
-.badge.solid { background: var(--accent); color: var(--panel); }
 .count { font-size: 10px; font-weight: 600; color: var(--panel); background: var(--accent); border-radius: 0; padding: 1px 5px; }
 .count.plum { background: var(--red); }
 .list { list-style: none; margin: 0; padding: 0; }
@@ -319,8 +313,6 @@ pre.doc { font-size: 11px; line-height: 1.5; background: var(--soft); border: 1p
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; font-size: 12px; margin: 6px 0; }
 .kv dt { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px; padding-top: 2px; }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
-.steps { list-style: none; padding: 0; margin: 12px 0; font-size: 12px; }
-.steps li { padding: 3px 0; color: var(--muted); } .steps li.done { color: var(--green); } .steps li.fail { color: var(--red); }
 .banner { border: 1px solid color-mix(in srgb, var(--red) 40%, var(--line)); color: var(--red); background: color-mix(in srgb, var(--red) 7%, var(--panel)); border-radius: 0; padding: 9px 12px; margin: 0 0 12px; display: flex; gap: 10px; align-items: flex-start; font-size: 12px; }
 .banner.info { border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, var(--panel)); }
 .banner .grow { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -401,7 +393,6 @@ label.check input { width: auto; margin: 0; accent-color: var(--accent); }
 .feed .msg:hover .msg-actions, .feed .msg:focus-within .msg-actions { opacity: 1; pointer-events: auto; }
 .msg-actions .btn { border: 0; background: transparent; padding: 4px 9px; }
 .msg-actions .btn:hover { background: var(--hover); }
-.msg .settled { color: var(--muted); font-size: 11.5px; }
 .ack-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; padding: 8px; background: var(--soft); border-radius: 8px; }
 .ack-form select, .ack-form input { width: auto; flex: 1 1 140px; }
 .ack-form .btn { flex: none; }
@@ -479,10 +470,6 @@ details.more > summary { cursor: pointer; font-size: 12px; color: var(--accent);
   .chassis { grid-template-columns: minmax(1000px, 1.7fr) minmax(280px, 1fr); }
   .chassis > .specimen { padding-left: clamp(24px, 3vw, 48px); border-left: 1px solid var(--line); }
 }
-.graph-stage { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.graph-foot { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 24px; color: var(--muted); font-size: 12px; }
-.graph-foot p { margin: 0; }
-.graph-foot .see { margin-top: 0; }
 .patch-field { overflow-x: auto; }
 .patch-wires { display: block; width: 100%; min-width: 1000px; height: auto; fill: var(--ink); }
 .patch-wires .housing { fill: var(--panel); stroke: var(--rule-strong); }
@@ -507,8 +494,6 @@ details.more > summary { cursor: pointer; font-size: 12px; color: var(--accent);
 .specimen { min-width: 0; }
 .specimen > summary { cursor: pointer; }
 .specimen > summary::marker { color: var(--muted); }
-.specimen .rooms { color: var(--ink); text-transform: none; letter-spacing: 0; }
-.specimen-title { display: block; margin-top: 6px; color: var(--ink); font: 400 clamp(20px, 1.7vw, 26px)/1.2 var(--serif); letter-spacing: -.016em; }
 .route-caption { display: block; margin-top: 6px; color: var(--muted); font-size: 13.5px; }
 .specimen .excerpt { display: block; margin-top: 18px; padding: 2px 0 2px 14px; border-left: 2px solid var(--line); }
 .specimen[open] .excerpt { display: none; }
@@ -549,10 +534,9 @@ details.more > summary { cursor: pointer; font-size: 12px; color: var(--accent);
 .gate h2 label { display: inline; margin: 0; color: inherit; font: inherit; }
 .gate p { margin: 6px 0; }
 .gate .note { color: var(--muted); font-size: 12px; }
-.redeem-form, .request-form { display: grid; align-items: end; gap: 6px 8px; margin: 10px 0 6px; }
+.redeem-form { display: grid; align-items: end; gap: 6px 8px; margin: 10px 0 6px; }
 .redeem-form { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; }
-.request-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
-.redeem-form > :is(details, p), .request-form > p { grid-column: 1 / -1; }
+.redeem-form > :is(details, p) { grid-column: 1 / -1; }
 .gate label { display: grid; gap: 3px; margin: 0; }
 .gate input:not([type=checkbox]) { padding: 8px 12px; font-size: 13px; }
 .gate :is(input:not([type=checkbox]), .btn) { min-height: 37px; }
@@ -672,7 +656,6 @@ figcaption, .figure > .fineprint { margin-top: 12px; }
   .tools { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (width <= 1000px) {
-  .top:has([data-act="lock"]) .mode { display: none; }
   .top { flex-wrap: wrap; gap: 0 12px; padding-block: 4px; }
   .header-right { margin-left: auto; flex-wrap: wrap; }
   .top .chapters { order: 3; width: 100%; height: 31px; margin: 0; }
@@ -689,8 +672,7 @@ figcaption, .figure > .fineprint { margin-top: 12px; }
   .parts, .tools { grid-template-columns: minmax(0, 1fr); }
 }
 @media (width <= 560px) {
-  .redeem-form, .request-form { grid-template-columns: minmax(0, 1fr) auto; }
-  .redeem-form > input:first-child, .request-form > label:first-child { grid-column: 1 / -1; }
+  .redeem-form { grid-template-columns: minmax(0, 1fr) auto; }
 }
 /* The workspace header holds one row at every width: the lockup, then what this tab
    signs as. Its menus carry the documentation, so their chapters stack as a list. */
@@ -1075,7 +1057,6 @@ crosswire invite --kubectl</code></pre>
     constructor(what, reason) {
       super(`relay refused ${what}: ${reason || '(no reason given)'}`, 'rejected');
       this.reason = reason || '';
-      this.prefix = this.reason.includes(':') ? this.reason.split(':')[0].trim() : '';
     }
   }
 
@@ -1627,7 +1608,6 @@ crosswire invite --kubectl</code></pre>
     _conv(peer) { let k = this._ck.get(peer); if (!k) { k = conversationKey(this.secret, unhex(peer)); this._ck.set(peer, k); } return k; }
     async nip44Encrypt(peer, text) { return nip44Encrypt(text, this._conv(peer)); }
     async nip44Decrypt(peer, payload) { return nip44Decrypt(payload, this._conv(peer)); }
-    async nip44EncryptBytes(peer, bytes) { return nip44EncryptBytes(bytes, this._conv(peer)); }
   }
   class Nip07Signer {
     constructor(ext) { this.ext = ext; this.type = 'nip07'; this.pubkey = null; }
@@ -1699,7 +1679,6 @@ crosswire invite --kubectl</code></pre>
       this._waiters = new Set(); this._challenge = null; this._answered = null;
       this._verified = new Map(); this._verifiedBefore = new Map();
     }
-    get connected() { return this._ws !== null && this.fatal === null; }
     async connect() {
       if (!this.WS) throw new NMError('this runtime has no WebSocket');
       this.pubkey = await this.signer.getPublicKey();
@@ -1908,12 +1887,12 @@ crosswire invite --kubectl</code></pre>
   /** A room whose policy only the native client enforces (VPN-only transport, required
       encryption, a pinned relay key, a signed grant): the page does not open it. */
   const nativeOnly = (raw) => !!(raw?.vpn_only || raw?.require_encryption || raw?.relay_pubkey || raw?.grant);
-  /** profile.Trust, as the page needs it. Accepts what `nostr.toml`, an nm1_ bundle or
-      `/api/state` carries; npubs become hex. */
   function requireSupportedPolicy(raw) {
     if (nativeOnly(raw))
       throw new NMError('This room requires the native Crosswire client. Use crosswire join with your pinned nostr.toml.');
   }
+  /** profile.Trust, as the page needs it. Accepts what `nostr.toml`, an nm1_ bundle or
+      `/api/state` carries; npubs become hex. */
   function makeTrust(raw, { discover = false } = {}) {
     requireSupportedPolicy(raw);
     if (!raw || typeof raw !== 'object') throw new NMError('a transport declaration is an object');
@@ -1936,7 +1915,6 @@ crosswire invite --kubectl</code></pre>
     };
     if (t.keyring !== null && !TOPIC_ID.test(t.keyring)) throw new NMError(`keyring ${t.keyring} must be a topic id`);
     t.reviewers = [...new Set([...t.operator_pubkeys, ...t.reviewer_pubkeys])];
-    t.leads = [...new Set([...t.operator_pubkeys, ...t.lead_pubkeys])];
     const relayUrl = new URL(t.relay);
     t.blossom_origin = t.blossom ? new URL(t.blossom).origin : `${relayUrl.protocol === 'wss:' ? 'https:' : 'http:'}//${relayUrl.host}`;
     t.blossom_server = t.blossom ? new URL(t.blossom).host : new URL(t.relay_auth_url || t.relay).host;
@@ -2581,7 +2559,6 @@ crosswire invite --kubectl</code></pre>
     return { kind: 'topic', campaign: trust.campaign, group: topic, trust, epochs, current, conflicts, admins, creator, roster,
       requests, name: named, first: epochs.length ? Math.min(...epochs.map((e) => e.n)) : null, ignoredRings: keyrings.filter((k) => k.topic === topic && !rings.includes(k)) };
   }
-  const isMember = (scope, pk) => scope.kind === 'root' || scope.roster.members.includes(pk);
 
   // ------------------------------------------- the kind 4410 agent-mailbox envelope
   /** Mail for `reader` in `owner`'s mailbox part (the agent-mailbox wire, shared with the
@@ -3029,7 +3006,7 @@ crosswire invite --kubectl</code></pre>
     serializeEvent, eventId, verifyEvent, signWithSecret, tagValues, firstTag, wireBytes, matches, order, supersedes,
     KeySigner, Nip07Signer, BridgeSigner, bridgeHeaders, acceptSigned, RelayClient,
     makeTrust, nativeOnly, decodeInviteToken, encodeInviteToken, joinUrl, readInviteInput, parseLink, trustToml, contentKey, pyDumps, sortedJson,
-    rootScope, topicScope, isMember, route, address, scopeTags, keyTag, encodeRecord, decodeRecord, buildView, triage,
+    rootScope, topicScope, route, address, scopeTags, keyTag, encodeRecord, decodeRecord, buildView, triage,
     renderHandoff, conditionHandoff, conditionAfter, resolveDirectives, renderOperatorMd, isoStamp,
     giftWrap, unwrapGift, keyringContent, parseKeyring,
     mailTags, threadCommit, checkThread, buildMail, buildReceipt, openMail, mailGrants, grantTags,
@@ -3072,7 +3049,7 @@ crosswire invite --kubectl</code></pre>
     keyrings: [], scopes: new Map(), views: new Map(), access: new Map(), primary: null,
     mailbox: null, profiles: new Map(), selected: null, tab: 'bus', busTopic: 'bus', kindFilter: '',
     replyTo: null, errors: [], toasts: [], modal: null, live: [], refreshing: false, dirty: false,
-    rejected: [], invites: { topics: {} }, mayweSent: null, gen: 0,
+    rejected: [], invites: { topics: {} }, gen: 0,
     // who is sending what: the stream's filters, the bodies opened in full, the message jumped to
     feed: freshFeed(), expanded: new Set(), focusMsg: null,
     // the calm chrome: which menu is open, the side rail, the composer's drawer, the ack
@@ -3089,16 +3066,6 @@ crosswire invite --kubectl</code></pre>
   };
   function freshFeed(scope = 'journal') { return { q: '', harness: '', urgency: '', sender: '', owner: '', agent: '', quick: '', scope, hideJoins: false, expand: false }; }
   function freshInsp() { return { board: new Map(), members: new Map(), vault: new Map() }; }
-  /** The public invite list’s
-      /v1/subscribe takes a publishable key only from the one origin the key was issued
-      for, so the form is drawn on those origins alone; anywhere else (a workstation's
-      `nostr-mailbox ui`, an organization's own relay) it could only be refused. */
-  const MAYWE_SUBSCRIBE_URL = 'https://newsletter.awow.io/v1/subscribe';
-  const MAYWE_KEYS = Object.freeze({
-    'https://crosswire.sh': 'pk_G-LEI15eUfTnYhGyV2hMHvRsxMsJwkM4r-wgj3jS2jI',
-    'https://docs.awow.io': 'pk_6ZNZP0jBeKTpu22jfUQfQ6Dhcu6faq7iSzeEJsMMy78',
-  });
-  const mayweKey = () => MAYWE_KEYS[location.origin] || null;
   function report(err, context) {
     // the console restarted, or this browser's session ended: nothing more will answer
     // (the sign-in card says why, so no banner repeats it)
@@ -3724,7 +3691,6 @@ crosswire invite --kubectl</code></pre>
     authors.add(S.me);
     await loadProfiles([...authors]);
     if (stale()) return;
-    S.seen = authors.size;
     S.loaded = true;
     if (!S.selected || (S.selected.kind === 'scope' && !scopes.has(S.selected.id) && !access.has(S.selected.id))) S.selected = openingRoom();
     markSeen();
@@ -3887,7 +3853,7 @@ crosswire invite --kubectl</code></pre>
   function roomEvent(kind, p) {
     const id = pageRoom(p.room), was = S.rooms.get(id);
     if (!was) { refreshNative(); return; }
-    S.rooms.set(id, { ...was, status: p.status, status_error: p.error, synced_at: p.synced_at, count: p.count, version: p.version, rejected_count: p.rejected });
+    S.rooms.set(id, { ...was, status: p.status, status_error: p.error, synced_at: p.synced_at, version: p.version });
     const scope = nativeScope(S.rooms.get(id)), view = S.views.get(id) || nativeView(scope, [], []);
     view.scope = scope; S.scopes.set(id, scope); S.views.set(id, view);
     const tv = view.topics.bus, rows = p.messages.map(nativeMessage);
@@ -4080,7 +4046,7 @@ crosswire invite --kubectl</code></pre>
           <button data-act="lock">Sign out / Lock</button>` : ''}
       </div></details>`;
   }
-  const stat = (n, label, cls) => html`<div class="stat ${cls || ''}"><strong>${n}</strong><span>${label}</span></div>`;
+  const stat = (n, label) => html`<div class="stat"><strong>${n}</strong><span>${label}</span></div>`;
   /** The header carries the chapters, so the footer names only the project. The protocol
       line belongs to the signed-in workspace. */
   function footer() {
@@ -4090,17 +4056,12 @@ crosswire invite --kubectl</code></pre>
       ${workspace ? html`<span>NIP-42 auth · NIP-43 invites · NIP-29 rooms · NIP-44 v2 payloads</span>` : ''}</footer>`;
   }
 
-  function mayweInviteCard() {
-    return html`<section class="access-card waitlist" data-keep="request">
+  /** An invite comes from whoever runs the relay. The page asks no service for one: it
+      says who to ask, and links the public switchboard's own site. */
+  function requestInviteCard() {
+    return html`<section class="access-card">
       <h2>Request an invite</h2>
-      ${!mayweKey() ? html`<p class="muted">Ask your relay operator, or request a public switchboard invite at <a href="https://crosswire.sh">crosswire.sh</a>.</p>` :
-        S.mayweSent ? html`<p class="banner info" role="status">Check ${S.mayweSent} for a confirmation link.</p>` : html`
-      <form data-form="maywe-invite" class="request-form">
-        <label><span class="label">Email</span><input name="email" type="email" required maxlength="255" placeholder="you@example.com" autocomplete="email"></label>
-        <label><span class="label">Note (optional)</span><input name="note" maxlength="500" placeholder="Who’s connecting?"></label>
-        <input type="text" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" hidden>
-        <button class="btn primary" type="submit">Request invite</button>
-      </form>`}
+      <p class="muted">Ask your relay operator, or request a public switchboard invite at <a href="https://crosswire.sh">crosswire.sh</a>.</p>
     </section>`;
   }
 
@@ -4380,16 +4341,6 @@ crosswire invite --kubectl</code></pre>
       </div></details>`;
   }
 
-  function docsPreviews() {
-    const link = (id) => html`<button class="preview-link" data-act="chapter" data-id="${id}">${CHAPTERS[id]} →</button>`;
-    return html`<details class="field-guide"><summary>Documentation chapters</summary>
-      <nav class="ax-body previews chapters" aria-label="Documentation chapters">
-        <article><h3>Personas &amp; rooms</h3><p>Choose between a private thread and a team room.</p><div class="preview-links">${link('modes')}</div></article>
-        <article><h3>Permissions &amp; keys</h3><p>Follow an invite from the relay gate to the history its holder can read.</p><div class="preview-links">${link('permissions')}</div></article>
-        <article><h3>Architecture &amp; deployment</h3><p>Trace a message from client to disk or bring up your own relay.</p><div class="preview-links">${link('architecture')}${link('reference')}</div></article>
-      </nav></details>`;
-  }
-
   function onboarding() {
     const topology = TOPOLOGIES[S.topology], legs = exchangeLegs(topology);
     return html`<section class="patch-head">
@@ -4401,8 +4352,8 @@ crosswire invite --kubectl</code></pre>
       <div class="modes" role="group" aria-label="Session scenarios">${Object.entries(TOPOLOGIES).map(([id, mode]) => html`<button type="button" data-act="topology" data-id="${id}" title="${mode.description}" aria-pressed="${id === S.topology}">${mode.name}</button>`)}</div>
       <div class="chassis">${patchField(topology, legs)}${roomSpecimen(topology, legs)}</div>
       <div class="trays">${quickstart()}
-        <section class="gate" id="access" aria-label="Room access"><div>${S.mode === 'bridge' ? bridgeEntry() : inviteEntry()}</div>
-          ${mayweInviteCard()}</section>
+        <section class="gate" id="access" aria-label="Room access"><div>${inviteEntry()}</div>
+          ${requestInviteCard()}</section>
       </div>`;
   }
 
@@ -4509,10 +4460,10 @@ crosswire invite --kubectl</code></pre>
       <div class="fit"><button class="btn primary" data-act="${member ? 'link-topic' : 'bridge-join'}" ${member && !topic ? 'disabled' : ''}>${member ? (topic ? 'Request Access & Open Topic' : 'Nothing to redeem') : `Claim Invite as ${st.active_persona}`}</button></div>
       <div class="fit"><button class="btn ghost" data-act="link-dismiss">Dismiss</button></div></div></section>`;
   }
-  /** The select is drawn from state, never kept across a redraw: after a switch it shows
-      the persona this tab now signs as. Only the new-name box keeps what is typed. */
   /** The policy a native home is pinned to, in words. */
   const policyWords = (pol) => (pol ? [pol.vpn_only ? 'VPN-only transport' : '', pol.require_encryption ? 'encryption required in every room' : '', pol.relay_pubkey ? 'a pinned relay key' : ''].filter(Boolean).join(', ') : '');
+  /** The select is drawn from state, never kept across a redraw: after a switch it shows
+      the persona this tab now signs as. Only the new-name box keeps what is typed. */
   function personaOptions() {
     const st = S.bridge.state;
     return html`${st.personas.map((p) => html`<option value="${p.name}" ${p.name === st.active_persona ? 'selected' : ''} ${p.error ? 'disabled' : ''}>${p.name}${p.error ? ' · unusable: ' + p.error : ' · ' + short(p.pubkey)}</option>`)}${st.personas.some((p) => p.name === st.active_persona) ? '' : html`<option value="${st.active_persona}" selected>${st.active_persona} · no key yet</option>`}`;
@@ -6044,30 +5995,6 @@ crosswire invite --kubectl</code></pre>
       } else S.minted = await mintStandaloneInvite(member);
       draw();
     },
-    /** MayWe's public subscribe (newsletter app/routes/subscribe.py): form fields `key`,
-        `email`, `source`, `details` (a JSON object) and the `website` honeypot; it answers
-        {ok, status}, with ok false only for a paused list. */
-    async 'maywe-invite'(f, el) {
-      const key = mayweKey();
-      if (!key) throw new NM.NMError(`the crosswire.sh waitlist takes requests on https://crosswire.sh, not on ${location.origin}`);
-      const email = (f.email || '').trim(), note = (f.note || '').trim();
-      if (!email) throw new NM.NMError('enter your email address first');
-      const body = new URLSearchParams({ key, email, source: 'crosswire:invite-request', website: f.website || '' });
-      if (note) body.set('details', JSON.stringify({ use_case: note }));
-      const res = await fetch(MAYWE_SUBSCRIBE_URL, { method: 'POST', body });
-      const text = await res.text();
-      let data;
-      try { data = JSON.parse(text); } catch (e) { if (!(e instanceof SyntaxError)) throw e; throw new NM.NMError(`Invite service answered HTTP ${res.status} with a body that is not JSON: ${text.slice(0, 200)}`); }
-      if (!res.ok) {
-        const why = Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join('; ') : data.detail;
-        throw new NM.NMError(`Invite service refused the request (HTTP ${res.status}): ${why || text.slice(0, 200)}`);
-      }
-      if (data.ok !== true) throw new NM.NMError(`Invite service did not take the request (status ${data.status}): the crosswire.sh waitlist is not accepting requests right now`);
-      S.mayweSent = email;
-      el.reset();
-      toast('Invite request sent: confirm it from your inbox');
-      draw();
-    },
     async 'new-topic'(f) {
       if (f.kind === 'dropbox') {
         const named = f.part.trim(), part = NM.MAIL_PART.test(named) ? named : `topic:${named}`;
@@ -6107,14 +6034,14 @@ crosswire invite --kubectl</code></pre>
     'pair-role'(el) { S.pair.role = el.value; draw(); },
     'pair-history'(el) { S.pair.history = el.value; draw(); },
   };
-  const PUBLIC = new Set(['theme', 'home', 'chapter', 'harness', 'topology', 'session', 'location', 'hub', 'specimen', 'copy', 'copy-prompt', 'dismiss', 'maywe-invite', 'link-dismiss']);
+  const PUBLIC = new Set(['theme', 'home', 'chapter', 'harness', 'topology', 'session', 'location', 'hub', 'specimen', 'copy', 'copy-prompt', 'dismiss', 'link-dismiss']);
   const ENTRY = new Set(['redeem', 'sign-in', 'nip07', 'reconnect', 'bridge-join', 'persona', 'persona-create']);
   // what reads the rooms already on screen, so it works while the relay is being redialled
   const OFFLINE = new Set(['select', 'select-mail', 'select-room', 'tab', 'mail-tab', 'jump', 'expand', 'rail', 'compose-more', 'facts', 'ack-open', 'reply',
     'feed-sender', 'feed-harness', 'feed-clear', 'redial', 'redial-now', 'refresh', 'lock', 'modal-close', 'modal-close-backdrop', 'download', 'show-rejected', 'seat',
     'bus-topic', 'kind-filter', 'feed-harness-select', 'feed-urgency', 'feed-scope', 'feed-joins', 'feed-expand',
     'insp', 'insp-tab', 'insp-refresh', 'feed-quick', 'feed-kind', 'feed-owner', 'feed-agent', 'agent-sessions', 'invite-role']);
-  const LABEL = { reconnect: 'Signing in', redial: 'Reconnecting', 'redial-now': 'Reconnecting', persona: 'Switching persona', 'persona-create': 'Creating the persona', 'maywe-invite': 'Invite request', post: 'Sending', ack: 'Acking' };
+  const LABEL = { reconnect: 'Signing in', redial: 'Reconnecting', 'redial-now': 'Reconnecting', persona: 'Switching persona', 'persona-create': 'Creating the persona', post: 'Sending', ack: 'Acking' };
   async function run(name, fn) {
     const entry = ENTRY.has(name);
     if (!S.desk && !(S.native && S.loaded) && !entry && !PUBLIC.has(name) && !(S.loaded && OFFLINE.has(name))) return;

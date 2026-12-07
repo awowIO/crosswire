@@ -38,9 +38,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from ..cli.output import PEER
 from ..crypto import bech32, secp256k1
 from ..crypto.event import Event, dumps, now
+from ..output import PEER
 from ..storage._files import write_private
 from ..storage.identity import Signer
 from ..storage.profile import MAX_EVENT_BYTES, Kind, ProfileError
@@ -79,10 +79,6 @@ class StagingUnavailable(StagingProblem):
     status = "not_staged"
 
 
-def _npub(pubkey: str) -> str:
-    return bech32.encode(bech32.NPUB, bytes.fromhex(pubkey))
-
-
 def stage_root() -> str:
     """The configured stage root, `~/…` or absolute."""
     return os.environ.get(STAGE_ROOT_ENV) or DEFAULT_STAGE_ROOT
@@ -104,10 +100,10 @@ class Item:
 
 
 class Dropbox:
-    def __init__(self, session: CampaignSession, signer: Signer, *, state_path: Path,
-                 user_home: Path, profile_home: Path):
-        self.session, self.signer = session, signer
-        self.me = signer.pubkey
+    def __init__(self, session: CampaignSession, *, state_path: Path, user_home: Path,
+                 profile_home: Path):
+        self.session, self.signer = session, session.signer
+        self.me = self.signer.pubkey
         self.relay_name = session.trust.relay_auth_url or session.trust.relay
         self.state_path, self.user_home = Path(state_path), Path(user_home)
         self.profile_home = Path(profile_home)
@@ -161,7 +157,7 @@ class Dropbox:
                                           at=now(self.relay.clock))
         return self._acl[owner]
 
-    def _publish_acl(self, kind: int, tags: list[list[str]], content: str = "", *,
+    def _publish_acl(self, kind: int, tags: list[list[str]], *,
                      about: str | None = None) -> Event:
         """Sign and publish one of this owner's ACL artifacts, stamped strictly after
         the newest one it already wrote about the same peer: per peer the newest wins,
@@ -171,7 +167,7 @@ class Dropbox:
             mine = [e for e in self.acl_events(self.me)
                     if e.pubkey == self.me and about in e.values("p")]
             stamp = max([stamp, *(e.created_at + 1 for e in mine)])
-        event = self.relay.sign(kind, tags, content, created_at=stamp)
+        event = self.relay.sign(kind, tags, "", created_at=stamp)
         self.relay.publish(event)
         self._acl.pop(self.me, None)
         return event
@@ -229,7 +225,7 @@ class Dropbox:
             raise MailError("the invite was already claimed and confirmed for another key; "
                             "nothing was sent")
         if taken == self.me:
-            return {"invite_id": invite.id, "mailbox": _npub(owner), "state": "granted",
+            return {"invite_id": invite.id, "mailbox": bech32.npub(owner), "state": "granted",
                     "grant": before.grants[self.me].to_dict()}
         proof = acl.claim_proof(invite.id, self.me, secret)
         claim = self.relay.sign(acl.CLAIM, [["mbx", owner], ["e", invite.id], ["p", owner],
@@ -241,7 +237,7 @@ class Dropbox:
         reason = next((why for ident, why in state.rejected if ident == claim.id), None)
         if reason is not None:
             raise MailError(f"the claim was published and does not stand: {reason}")
-        return {"invite_id": invite.id, "claim_id": claim.id, "mailbox": _npub(owner),
+        return {"invite_id": invite.id, "claim_id": claim.id, "mailbox": bech32.npub(owner),
                 "state": "pending_owner_confirmation",
                 "next": "the owner's client confirms the first valid claim of an invite the "
                         "next time it reads its dropbox; mail is accepted after that"}
@@ -332,13 +328,13 @@ class Dropbox:
         if owner == self.me:
             if not acl.can_read(owner, route.reader, author=self.me, recipient=route.reader,
                                 part=route.part, thread_opener=route.opener, grants=grants):
-                raise MailError(f"{_npub(route.reader)} cannot read {route.part!r} in your "
+                raise MailError(f"{bech32.npub(route.reader)} cannot read {route.part!r} in your "
                                 "mailbox under its grant; nothing was sent")
             return
         denial = acl.write_denial(owner, self.me, recipient=route.reader, part=route.part,
                                   thread_opener=route.opener, grants=grants)
         if denial:
-            raise MailError(f"{denial} (mailbox {_npub(owner)}): ask its owner for "
+            raise MailError(f"{denial} (mailbox {bech32.npub(owner)}): ask its owner for "
                             "`acl grant`; nothing was sent")
 
     def _deliver(self, kind: int, route: Route, content: dict, *, seat: Signer | None,
@@ -382,7 +378,8 @@ class Dropbox:
             state["opened"] = sorted(set(state["opened"]) | {route.thread})
             self._save(state)
         return {"id": event.id, "msg_id": route.msg, "thread": route.thread,
-                "mailbox": _npub(route.owner), "to": _npub(route.reader), "part": route.part,
+                "mailbox": bech32.npub(route.owner), "to": bech32.npub(route.reader),
+                "part": route.part,
                 "attachments": [{k: a[k] for k in ("dest", "bytes", "sha256")} for a in manifest],
                 "bytes_used": event.wire_bytes, "bytes_cap": MAX_EVENT_BYTES,
                 "bytes_used_pct": round(100 * event.wire_bytes / MAX_EVENT_BYTES, 1)}
@@ -399,7 +396,7 @@ class Dropbox:
         event = self._deliver(RECEIPT, route, {"v": 1, "status": status, "note": note,
                                                "ref": parent.route.msg}, seat=None, cert=None)
         return {"id": event.id, "acknowledged": parent.event.id, "status": status,
-                "to": _npub(route.reader)}
+                "to": bech32.npub(route.reader)}
 
     # ---------------------------------------------------------------------- read
     def _gates(self) -> dict[str, str]:
@@ -456,8 +453,8 @@ class Dropbox:
             opened = pairwise.open_envelope(event, self.signer, route)
         except pairwise.EnvelopeError as exc:
             return Item(event, route, "invalid", problem=str(exc))
-        source = grants if route.owner == self.me else mine
-        tier = source[event.pubkey].trust if event.pubkey in source else acl.DEFAULT_TRUST
+        # the gate's tier is this mailbox's own grant to the sender, never another owner's
+        tier = mine[event.pubkey].trust if event.pubkey in mine else acl.DEFAULT_TRUST
         if gates.get(event.id) == "rejected":       # a human's decline is final, any tier
             state = "rejected"
         elif tier == "trusted_auto" or gates.get(event.id) == "handled":
@@ -488,11 +485,11 @@ class Dropbox:
     def show(self, item: Item, staged: dict | None = None) -> dict:
         event, route = item.event, item.route
         out = {"id": event.id, "kind": "receipt" if event.kind == RECEIPT else "message",
-               "from": {"npub": _npub(event.pubkey)}, "state": item.state,
+               "from": {"npub": bech32.npub(event.pubkey)}, "state": item.state,
                "trust": item.trust, "created_at": event.created_at}
         if route is not None:
             out.update({"msg_id": route.msg, "thread": route.thread,
-                        "mailbox": _npub(route.owner), "part": route.part,
+                        "mailbox": bech32.npub(route.owner), "part": route.part,
                         "reply_to": route.reply_to})
         if item.state in ("quarantined", "invalid"):
             out["problem"] = item.problem
@@ -522,7 +519,7 @@ class Dropbox:
                     out["attachments"] = atts
         return out
 
-    def read(self, *, everything: bool = False, mark: bool = True) -> list[dict]:
+    def read(self, *, everything: bool = False) -> list[dict]:
         """The mail WAITING (all of it with `everything`). Every released mail with a
         file not staged yet is staged, listed or not, so an unavailable blob is retried
         on each read; mail already read is listed again when that changed a status."""
@@ -541,9 +538,8 @@ class Dropbox:
             if everything or item.state in WAITING or restaged:
                 items.append(item)
         out = [self.show(i, state["staged"]) for i in items]
-        if mark:
-            state["read"] = sorted(set(state["read"]) | {i.event.id for i in items
-                                                         if i.state == "unread"})
+        state["read"] = sorted(set(state["read"]) | {i.event.id for i in items
+                                                     if i.state == "unread"})
         self._save(state)
         return out
 
@@ -566,14 +562,14 @@ class Dropbox:
                 where, verdict = att["dest"], f"refused: {exc}"
             files.append({"dest": att["dest"], "target": where, "bytes": att["bytes"],
                           "sha256": att["sha256"], "verdict": verdict})
-        return {"id": item.event.id, "from": _npub(item.event.pubkey),
+        return {"id": item.event.id, "from": bech32.npub(item.event.pubkey),
                 "agent": item.opened.label, "harness": item.opened.harness,
                 "kind": "receipt" if item.event.kind == RECEIPT else "message",
                 "subject": content.get("subject"),
                 "body": content.get("body", content.get("note")), "attachments": files}
 
-    def approve(self, ident: str, *, decline: bool = False, overwrite: bool = False,
-                note: str | None = None) -> dict:
+    def approve(self, ident: str, *, decline: bool = False, overwrite: bool = False
+                ) -> dict:
         """Publish the human's ruling on one pending mail, then stage its files if it
         reads back released. Both reads derive the ACL afresh (`items`), so a sender
         revoked since `review` is refused, and one revoked since the ruling has nothing
@@ -584,7 +580,7 @@ class Dropbox:
         self.session.publish(Kind.ACK, "ack", {
             "seat": GATE_SEAT, "msg_id": item.event.id,
             "disposition": "rejected" if decline else "handled", "result_ref": None,
-            "note": note or ("declined" if decline else "approved") + " by a human at a terminal"},
+            "note": ("declined" if decline else "approved") + " by a human at a terminal"},
             topic=DROPBOX, tags=[["e", item.event.id]])
         released = self.find(item.event.id)
         state = self._state()
@@ -601,7 +597,7 @@ class Dropbox:
         for item in self.items(settle=False):
             if item.state in totals:
                 totals[item.state] += 1
-        return {"me": _npub(self.me), **totals}
+        return {"me": bech32.npub(self.me), **totals}
 
     @staticmethod
     def hook_line(status: dict) -> str:
@@ -660,7 +656,7 @@ class Dropbox:
         finally:
             os.close(parent)
 
-    def _stage_one(self, item: Item, att: dict, overwrite: bool) -> dict:
+    def _stage_one(self, att: dict, overwrite: bool) -> dict:
         try:
             ciphertext = self.session.blobs().download(att["blob"])
         except DigestMismatch as exc:
@@ -707,7 +703,7 @@ class Dropbox:
                 results.append(settled[att["dest"]])
                 continue
             try:
-                results.append(self._stage_one(item, att, overwrite))
+                results.append(self._stage_one(att, overwrite))
             except StagingProblem as exc:
                 results.append({"dest": att["dest"], "bytes": att["bytes"],
                                 "sha256": att["sha256"], "status": exc.status,

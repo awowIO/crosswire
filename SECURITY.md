@@ -130,11 +130,12 @@ token, because anyone who reaches a public URL can load it. Its Authorize form c
 a CSRF token bound to that proof and is refused from another site. A code goes only to
 a redirect URI the client registered, https or loopback, is bound to its PKCE
 challenge, and is spent by its first use. OAuth grants are kept as token digests in
-`<home>/mcp-oauth.json` (`0600`). The console's card is one click, since the console
-answers its own loopback Host alone. The server binds loopback by default and refuses a
-bind beyond loopback without a bearer. It checks `Origin` on every request, and `Host`
-whenever it runs without a bearer. An HTTP client is offered no argument naming a file
-on the server's machine, so a prompt-injected remote model cannot upload local files.
+`<home>/mcp-oauth.json` (`0600`). The console's card asks for the same proof: reaching
+its loopback Host proves nothing, since any local process can. The server binds
+loopback by default and refuses a bind beyond loopback without a bearer. It checks
+`Origin` on every request, and `Host` whenever it runs without a bearer. An HTTP client
+is offered no argument naming a file on the server's machine, so a prompt-injected
+remote model cannot upload local files.
 Serve a remote client such as ChatGPT from a dedicated `--home` holding one Persona,
 and put TLS in front of any port reachable from the network.
 

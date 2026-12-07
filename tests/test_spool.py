@@ -338,12 +338,12 @@ def test_spool_prints_nothing_until_something_is_due_and_counts_without_peer_byt
     loaded = subprocess.run([sys.executable, "-X", "importtime", str(LAUNCHER), "spool",
                              *map(str, home)], capture_output=True, text=True,
                             env=_environment(), check=True)
-    # `spool`, the three small modules it imports, and the (empty or lazy) package
-    # __init__s they sit in: no relay, crypto, MCP or CLI command code
+    # `spool`, the four small modules it imports, and the (empty or lazy) package
+    # __init__s they sit in: no relay, crypto, MCP or CLI code
     assert set(re.findall(r"\| +(nostr_mailbox[\w.]*)\n", loaded.stderr)) == {
         "nostr_mailbox", "nostr_mailbox._compat", "nostr_mailbox.errors",
-        "nostr_mailbox.storage", "nostr_mailbox.storage._files", "nostr_mailbox.storage.origin",
-        "nostr_mailbox.storage.spool", "nostr_mailbox.cli", "nostr_mailbox.cli.output"}
+        "nostr_mailbox.output", "nostr_mailbox.storage", "nostr_mailbox.storage._files",
+        "nostr_mailbox.storage.origin", "nostr_mailbox.storage.spool"}
 
     path.write_text("{not json")
     broken = _crosswire("spool", *home, check=False)

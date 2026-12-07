@@ -77,6 +77,11 @@ def decode(expected_hrp: str, text: str) -> bytes:
     return payload
 
 
+def npub(pubkey: str) -> str:
+    """`npub1…` for a public key given as 64 hex characters."""
+    return encode(NPUB, bytes.fromhex(pubkey))
+
+
 def pubkey_hex(text: str) -> str:
     """A public key given as `npub1…` or as 64 hex characters, as lowercase hex."""
     text = text.strip()

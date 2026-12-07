@@ -46,7 +46,6 @@ import contextlib
 import hashlib
 import hmac
 import html
-import ipaddress
 import json
 import os
 import re
@@ -60,6 +59,7 @@ from pathlib import Path
 from urllib.parse import unquote_plus, urlencode, urlsplit
 
 from ..errors import NostrError
+from ..protocol.ws import is_loopback
 from ..storage._files import write_private
 from ..storage.profile import ProfileError, slug
 
@@ -121,17 +121,6 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _loopback(host: str | None) -> bool:
-    if host is None:
-        return False
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def redirect_problem(uri) -> str | None:
     """Why `uri` cannot be a redirect URI here, or None: https to a host, or http to a
     loopback host; no fragment (RFC 6749 §3.1.2) and no credentials."""
@@ -152,7 +141,7 @@ def redirect_problem(uri) -> str | None:
         return f"{uri!r} holds a backslash, a space or a control character"
     if parts.scheme == "https" and host:
         return None
-    if parts.scheme == "http" and _loopback(host):
+    if parts.scheme == "http" and is_loopback(host):
         return None
     return (f"{uri!r} is neither https nor http on a loopback host (127.0.0.1, [::1], "
             "localhost): a code is never sent anywhere else")
@@ -166,7 +155,7 @@ def _same_redirect(registered: str, asked: str) -> bool:
         return True
     mine, theirs = urlsplit(registered), urlsplit(asked)
     host = theirs.netloc.rsplit(":", 1)[0] if theirs.port is not None else theirs.netloc
-    return (mine.scheme == "http" and _loopback(mine.hostname)
+    return (mine.scheme == "http" and is_loopback(mine.hostname)
             and (theirs.scheme, host, theirs.path, theirs.query)
             == (mine.scheme, mine.netloc.rsplit(":", 1)[0] if mine.port is not None
                 else mine.netloc, mine.path, mine.query))
@@ -200,7 +189,7 @@ class OAuth:
         self.path, self._bearer = Path(path), bearer
         self._clock = clock
         self._lock = threading.Lock()
-        self._held: tuple[tuple[int, int] | None, dict] | None = None
+        self._held: tuple[tuple[int, int, int] | None, dict] | None = None
         self._codes: dict[str, dict] = {}           # sha256(code) -> what it was bound to
         self._spent: dict[str, tuple[str, float]] = {}  # sha256(code) -> (grant id, expiry)
 
@@ -679,8 +668,9 @@ def consent_page(*, name: str | None, owner: bool, error: str | None, redirect: 
     where = urlsplit(redirect)
     about = (f"<section><p class=brand>Nostr Mailbox</p>"
              f"<h1>Authorize <code>{esc(name)}</code> to connect to Nostr Mailbox</h1>"
-             "<p>It will use this server's mailbox tools (list, invite, join, post, watch and "
-             "the board) as the persona you choose, and only as it, until you revoke it.</p>"
+             "<p>It will use this server's mailbox tools (list, watch, history, ack, post, "
+             "invite, join, the board and revoke) as the persona you choose, and only as it, "
+             "until you revoke it.</p>"
              f"<dl><dt>App</dt><dd>{esc(name)}</dd>"
              f"<dt>Returns to</dt><dd><code>{esc(where.scheme)}://{esc(where.netloc)}</code></dd>"
              f"<dt>Server</dt><dd><code>{esc(origin)}</code></dd></dl></section>")
@@ -724,7 +714,3 @@ def _document(title: str, inner: str) -> str:
             "<meta name=\"color-scheme\" content=\"light dark\">\n"
             f"<title>{html.escape(title)}</title>\n<style>{_STYLE}</style>\n</head>\n"
             f"<body>\n<main><div class=\"card\">{inner}</div></main>\n</body>\n</html>\n")
-
-
-__all__ = ["ACCESS_TOKEN_LIFETIME_S", "CODE_LIFETIME_S", "OAUTH_FILE", "OAuth", "OAuthError",
-           "OAuthStoreError", "consent_page", "redirect_problem", "single"]

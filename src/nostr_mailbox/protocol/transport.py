@@ -1,23 +1,16 @@
 """Outbound TCP policy shared by the relay WebSocket and both HTTP clients."""
 import http.client
 import ipaddress
-import os
 import socket
 import time
 
 from ..errors import NostrError
+from ..switches import enabled
 
 _LOOPBACK = tuple(map(ipaddress.ip_network, ("127.0.0.0/8", "::1/128")))
 _NETWORKS = _LOOPBACK + tuple(map(ipaddress.ip_network, (
     "100.64.0.0/10", "fd7a:115c:a1e0::/48",
 )))
-
-
-def enabled(name: str, configured: bool = False) -> bool:
-    value = os.environ.get(name, "0")
-    if value not in ("0", "1"):
-        raise NostrError(f"{name} must be 0 or 1")
-    return configured or value == "1"
 
 
 def _within(address: str, networks) -> bool:
@@ -65,7 +58,7 @@ def dial(address, timeout: float, source_address=None, *, vpn_only: bool = False
         try:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("VPN dial deadline passed")
+                raise TimeoutError("dial deadline passed")
             sock.settimeout(remaining)
             if source_address:
                 sock.bind(source_address)

@@ -56,15 +56,14 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ..cli import commands as cli
-from ..cli.output import safe_text
 from ..crypto.event import DEFAULT_WAIT_S
 from ..errors import NostrError
-from ..mcp import server as mcp
+from ..output import safe_text
 from ..protocol.backend import (
     BUS,
     Message,
@@ -74,9 +73,10 @@ from ..protocol.backend import (
     own_ids,
 )
 from ..protocol.keyring import KeyRing
-from . import origin, spool
-from .identity import DEFAULT_NAME, home
-from .profile import Trust
+from ..storage import origin, spool
+from ..storage.identity import DEFAULT_NAME, home
+from ..storage.profile import Trust
+from . import server as mcp
 
 if TYPE_CHECKING:
     from ..protocol.backend import CampaignSession
@@ -90,11 +90,9 @@ DIGESTED = frozenset({"mailbox_post", "mailbox_list", "mailbox_history", "mailbo
                       "mailbox_ack"})
 
 
-def disabled(env: Mapping[str, str] = os.environ, *, flag: bool = False) -> bool:
-    """`--no-watcher`, or CROSSWIRE_NO_WATCHER set to anything but empty, 0, false or
-    no."""
-    return flag or (env.get(NO_WATCHER_ENV) or "").strip().lower() not in (
-        "", "0", "false", "no")
+def disabled() -> bool:
+    """CROSSWIRE_NO_WATCHER switched on (`--no-watcher` is the caller's own flag)."""
+    return origin.switched_on(NO_WATCHER_ENV)
 
 
 @dataclass
@@ -158,20 +156,8 @@ class Watcher:
                                              "timeout_seconds", "client") if k in server})
 
     @property
-    def root(self):
-        return self._call.root
-
-    @property
     def persona(self) -> str:
         return self._call.persona
-
-    def channels(self) -> list[str]:
-        with self._cond:
-            return list(self._lanes)
-
-    def threads(self) -> list[threading.Thread]:
-        with self._cond:
-            return [lane.thread for lane in self._lanes.values() if lane.thread is not None]
 
     @staticmethod
     def _say(text: str) -> None:
@@ -323,24 +309,13 @@ class Watcher:
                 backend = NostrRelayChannelBackend(session, session_id=self.session_id)
                 with contextlib.closing(backend.tail(BUS, self.seat)) as passes:
                     for unsettled, signed in passes:
-                        if self._rotated(lane, session):
+                        if session.rekeyed(lane.rejected):
                             unsettled, signed = backend._unsettled(BUS, self.seat)
                         self._passed(lane, session, unsettled, signed)
         finally:
             with self._cond:
                 self._sessions.discard(session)
                 lane.notices += [n for n in session.relay.notices if n not in lane.notices]
-
-    def _rotated(self, lane: _Lane, session: CampaignSession) -> bool:
-        """A pass that met records it could not admit, on a topic with an epoch keyring,
-        fetches the keys delivered since it connected (a rotation may have made them),
-        and is read again: True."""
-        fresh = [ident for ident, _ in session.rejected if ident not in lane.rejected]
-        if not fresh or session.keyring is None:
-            return False
-        session.rejected.clear()
-        session.sync_keyring()
-        return True
 
     def _passed(self, lane: _Lane, session: CampaignSession, unsettled: list[Message],
                 signed: list[Message]) -> None:

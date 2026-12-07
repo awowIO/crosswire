@@ -34,9 +34,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from ..console._serve import Listener
+from .._serve import Listener
 from ..crypto import bech32, nip44, secp256k1
-from ..crypto.event import DEFAULT_WAIT_S, Event, NostrError, dumps, sign_with_secret, verify_event
+from ..crypto.event import DEFAULT_WAIT_S, Event, dumps, sign_with_secret, verify_event
+from ..errors import NostrError
 from . import origin, vault
 from ._files import PRIVATE as _PRIVATE
 from ._files import make_private_dirs, require_private_dirs, write_private
@@ -119,7 +120,7 @@ class LocalSigner:
         return self._conversations[peer_pubkey]
 
     def __repr__(self) -> str:                      # never the secret
-        return f"LocalSigner({bech32.encode(bech32.NPUB, bytes.fromhex(self.pubkey))})"
+        return f"LocalSigner({bech32.npub(self.pubkey)})"
 
 
 class CommandSigner:
@@ -352,7 +353,7 @@ class Identity:
 
     @property
     def npub(self) -> str:
-        return bech32.encode(bech32.NPUB, bytes.fromhex(self.pubkey))
+        return bech32.npub(self.pubkey)
 
     def signer(self, *, timeout_s: float) -> Signer:
         kind = self.signer_spec["type"]
@@ -410,7 +411,7 @@ def create_identity(name: str = DEFAULT_NAME, *, base: str | Path | None = None,
         spec = {"type": "local", "nsec": bech32.encode(bech32.NSEC, secret)}
         pub = secp256k1.pubkey_gen(secret).hex()
     body = {"schema": SCHEMA, "name": name, "pubkey": pub,
-            "npub": bech32.encode(bech32.NPUB, bytes.fromhex(pub)), "signer": spec}
+            "npub": bech32.npub(pub), "signer": spec}
     root = path.parent.parent
     require_private_dirs(root, path.parent)
     # A home's first identity declares how the home keeps its keys: sealed under an

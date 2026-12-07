@@ -1,8 +1,9 @@
 """The command line: `nostr-mailbox …` (also installed as `crosswire …`), `python -m
 nostr_mailbox …`, and the skill script.
 
-Every command prints one JSON document on stdout, except `relay probe`, which prints a
-report for a person unless given `--json`. Exit 0 means it completed; exit 1
+Every command prints one JSON document on stdout, except where the reader is a person or
+a hook: `relay probe` (a report, unless given `--json`), `spool`, `status --hook` and
+`handoff read --render` print text. Exit 0 means it completed; exit 1
 means it did not, with `error: …` on stderr; a command over several ids that stops
 part-way prints which ids completed before it exits 1. Secrets never travel on the
 command line: an invite code is read from a file, a pipe or a hidden prompt, and a key
@@ -50,8 +51,11 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from .._serve import Stopped, stoppable
 from ..crypto import bech32, secp256k1
-from ..crypto.event import NostrError, now, unsigned, verify_event
+from ..crypto.event import HEX64, now, unsigned, verify_event
+from ..errors import NostrError
+from ..output import OPERATOR, PEER, display, safe_text
 from ..protocol import acl, bridge, pairwise, transport
 from ..protocol import keyring as keyrings
 from ..protocol.backend import (
@@ -65,6 +69,8 @@ from ..protocol.backend import (
     NostrRelayChannelBackend,
     PartialBatch,
     Relevance,
+    kept,
+    own_ids,
 )
 from ..protocol.groups import ADMIN_KINDS, CREATE_GROUP, JOIN_REQUEST, ROLES, Topic, topic_id
 from ..protocol.keyring import KeyRing
@@ -117,7 +123,6 @@ from ..storage.profile import (
     Trust,
 )
 from . import selfhost
-from .output import OPERATOR, PEER, display, safe_text
 
 TRUST_ENV = "NOSTR_MAILBOX_TRUST"
 IDENTITY_ENV = "NOSTR_MAILBOX_IDENTITY"
@@ -247,6 +252,11 @@ def _trust(args) -> Trust:
     return _load_declaration(args, Path(path))
 
 
+def join_one_liner(token: str) -> str:
+    """The command that joins with `token` on a machine with nothing installed yet."""
+    return f"uvx --from git+https://github.com/awowIO/crosswire nostr-mailbox join {token}"
+
+
 def _endpoint(trust: Trust) -> tuple[str, str]:
     """The campaign and the relay it is reached at, as a pin compares them."""
     return trust.campaign, trust.relay_auth_url or trust.relay
@@ -294,18 +304,26 @@ def _load_declaration(args, path: Path) -> Trust:
     return trust
 
 
+# What a declaration may carry beside its relay, campaign and operators: `_mapping` reads
+# these off a `Trust` and `_write_trust_file` writes them, so a key named here once is
+# kept by both (a policy flag dropped on the way to disk would be a policy turned off).
+_OPTIONAL_ROSTERS = ("lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys")
+_OPTIONAL_SCALARS = ("group", "blossom", "relay_auth_url", "campaign_key", "keyring",
+                     "relay_pubkey", "mcp_persona")
+_FLAGS = ("allow_cleartext", "vpn_only", "require_encryption")
+
+
 def _mapping(trust: Trust) -> dict:
     """A trust as the keys a `nostr.toml` (or a token's bundle) declares."""
     out = {"schema": "cf.transport/1", "relay": trust.relay, "campaign": trust.campaign,
-           "operator_pubkeys": [_npub(k) for k in sorted(trust.operator_pubkeys)]}
-    for roster in ("lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys"):
+           "operator_pubkeys": [bech32.npub(k) for k in sorted(trust.operator_pubkeys)]}
+    for roster in _OPTIONAL_ROSTERS:
         if getattr(trust, roster):
-            out[roster] = [_npub(k) for k in sorted(getattr(trust, roster))]
-    for attr in ("group", "blossom", "relay_auth_url", "campaign_key", "keyring",
-                 "relay_pubkey", "mcp_persona"):
+            out[roster] = [bech32.npub(k) for k in sorted(getattr(trust, roster))]
+    for attr in _OPTIONAL_SCALARS:
         if getattr(trust, attr):
             out[attr] = getattr(trust, attr)
-    for flag in ("allow_cleartext", "vpn_only", "require_encryption"):
+    for flag in _FLAGS:
         if getattr(trust, flag):
             out[flag] = True
     return out
@@ -324,14 +342,13 @@ def _write_trust_file(path: Path, mapping: dict) -> None:
             f'campaign = {json.dumps(said["campaign"])}',
             f'operator_pubkeys = {json.dumps(list(said["operator_pubkeys"]))}',
         ]
-        for opt in ("lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys"):
+        for opt in _OPTIONAL_ROSTERS:
             if said.get(opt):
                 lines.append(f"{opt} = {json.dumps(list(said[opt]))}")
-        for scalar in ("group", "blossom", "relay_auth_url", "campaign_key", "keyring",
-                       "relay_pubkey", "mcp_persona"):
+        for scalar in _OPTIONAL_SCALARS:
             if said.get(scalar):
                 lines.append(f"{scalar} = {json.dumps(said[scalar])}")
-        for flag in ("allow_cleartext", "vpn_only", "require_encryption"):
+        for flag in _FLAGS:
             if said.get(flag) is True:
                 lines.append(f"{flag} = true")
         return "\n".join(lines) + "\n"
@@ -398,7 +415,7 @@ def _register_org(args, trust: Trust, *, trust_file: Path | None) -> Path:
     (when this machine holds one) where the campaign's own declaration lives."""
     path, entry = _org_entry(args, trust)
     updated = {"schema": ORG_SCHEMA, "campaign": trust.campaign, "relay": trust.relay,
-               "operator_pubkeys": [_npub(k) for k in sorted(trust.operator_pubkeys)],
+               "operator_pubkeys": [bech32.npub(k) for k in sorted(trust.operator_pubkeys)],
                "personas": sorted({*entry.get("personas", []), args.identity}),
                "updated_at": int(time.time())}
     held = str(trust_file) if trust_file is not None else entry.get("trust_file")
@@ -525,7 +542,7 @@ def _decode_invite_token(token: str) -> tuple[str, dict | None, str | None, dict
                                f"{sorted(wanted)} and name its topic as its keyring")
         if data.get("group") != topic_id(extra["topic"]):
             raise ProfileError("nm1_ topic token group differs from its topic")
-        if not isinstance(extra["owner"], str) or not keyrings._HEX64.fullmatch(extra["owner"]):
+        if not isinstance(extra["owner"], str) or not HEX64.fullmatch(extra["owner"]):
             raise ProfileError("nm1_ topic token does not name the inviter's key")
         if not isinstance(extra["group_code"], str) or not extra["group_code"]:
             raise ProfileError("nm1_ topic token carries no group code")
@@ -565,10 +582,6 @@ def _session(args, *, trust: Trust | None = None, sync_keys: bool = True,
 
 def _seat(args) -> str:
     return args.seat or args.identity
-
-
-def _npub(pubkey: str) -> str:
-    return bech32.encode(bech32.NPUB, bytes.fromhex(pubkey))
 
 
 def _with_rejected(session: CampaignSession, result: dict) -> dict:
@@ -673,7 +686,7 @@ def _text(value: str | None) -> str:
 def _directive_dict(directive) -> dict:
     return {"authority": OPERATOR, "id": directive.event_id, "seq": directive.seq,
             "prev": directive.prev,
-            "operator": _npub(directive.operator), "created_at": directive.created_at,
+            "operator": bech32.npub(directive.operator), "created_at": directive.created_at,
             "audience": list(directive.audience), "graph_digest": directive.graph_digest,
             "overrules": list(directive.overrules), "text": directive.text}
 
@@ -952,8 +965,7 @@ def _join_declaration(args, offered: Trust, topic: str | None) -> tuple[Trust, P
     if not path.exists():
         return offered, path, []
     held = Trust.load(path)
-    if ((held.campaign, held.relay_auth_url or held.relay)
-            != (offered.campaign, offered.relay_auth_url or offered.relay)):
+    if _endpoint(held) != _endpoint(offered):
         raise ProfileError(
             f"{path} declares campaign {held.campaign!r} on "
             f"{held.relay_auth_url or held.relay}; this token is for {offered.campaign!r} "
@@ -1066,7 +1078,7 @@ def _redeem_invite(args, decoded, *, pin: Trust | None) -> dict:
                 out["next"] = (
                     f"you hold none of this topic's keys: write to it as sealed mail to its "
                     f"keeper, `nostr-mailbox --topic {topic} mail send --to "
-                    f"{_npub(extra['owner'])} --part topic:{topic} …`, once the keeper has "
+                    f"{bech32.npub(extra['owner'])} --part topic:{topic} …`, once the keeper has "
                     "run `topic sync`")
         elif trust.keyring:
             out["next"] = (f"ask the admins of topic {trust.keyring} to admit this key: "
@@ -1312,7 +1324,7 @@ def _grant_signer(args, trust):
 def cmd_relay_invite(args) -> dict:
     """One single-use relay invite. Minted over the WebSocket (NIP-43 kind 28935) when
     the relay lets members do that; through the relay's admin CLI only when asked for
-    (`--admin`, or a reach flag). With `--bundle` (the `invite` alias) it also carries a
+    (`--admin`, or a reach flag). Run as `invite` (which sets `bundle`) it also carries a
     self-contained `token` (`nm1_...`) and a one-line join command."""
     member = getattr(args, "member", None) or getattr(args, "member_name", None)
     bundled = getattr(args, "bundle", False) or transport.enabled("CROSSWIRE_REQUIRE_ENCRYPTION")
@@ -1327,8 +1339,7 @@ def cmd_relay_invite(args) -> dict:
                                      expires_at=_invite_expiry(invite))
         return {**invite, **({"member": member} if member else {}), "token": token,
                 "join_url": _join_url(trust, token),
-                "one_liner": f"uvx --from git+https://github.com/awowIO/crosswire "
-                             f"nostr-mailbox join {token}"}
+                "one_liner": join_one_liner(token)}
 
     return _hand_out(args, lambda: _mint_relay_invite(args), wrap)
 
@@ -1429,7 +1440,121 @@ def cmd_watch(args) -> dict:
 
 
 def cmd_listen(args) -> dict:
-    return spool.listen(args)
+    """`crosswire listen`: keeps this seat's spool current from one live subscription
+    (`spool`'s module docstring says what it writes). Ends when the timeout passes,
+    when a signal stops it, or, with `--once`, once an item that was not in the spool
+    when it started is there (exit 1 if the timeout passes first), whichever writer of
+    the spool put it there: an MCP server watching the same channel may spool it first.
+    `spooled` lists those ids, and a wake prints their spool `items` too. A dropped
+    connection is dialled again with backoff (`spool.RECONNECT_FIRST_SECONDS` doubling
+    to `spool.RECONNECT_MAX_SECONDS`) unless `--once` or `--no-reconnect`, which end on
+    it with the error."""
+    from ..mcp import server as mcp
+
+    root, persona, seat = home(args.home), args.identity, _seat(args)
+    me = _session_id(args)
+    path = spool.spool_path(root, persona, seat, me)
+    call = mcp._Call(root=root, persona=persona, trust=args.trust, topic=args.topic_trust,
+                     timeout_seconds=args.timeout_seconds)
+    where = mcp._resolve(call, args.channel)
+    channel = where.topic or where.channel
+    if channel == BUS and call.trust:           # as a server started with no flags names it
+        plain = mcp._bus(mcp._Call(root=root, persona=persona))
+        channel = mcp._bus_id(Trust.load(call.trust).campaign, plain)
+    ctx = call.parse(["watch"], options=[("seat", seat)], scope=where.flags,
+                     positionals=[BUS])
+    relevance = {"for_me": not args.include_broadcasts, "kinds": _kinds(args),
+                 "session_id": me, "harness": origin.harness()}
+    label = mcp._labels(call)
+    deadline = None if args.listen_seconds is None else time.monotonic() + args.listen_seconds
+    redial = not (args.once or args.no_reconnect)
+    out: dict = {"channel": channel, "seat": seat, "spool": str(path), "spooled": [],
+                 "ended": "timed_out"}
+    if me is not None:
+        out["session_id"] = me
+    health = {"pid": os.getpid(), "host": spool.host(), "connected": False,
+              "started_at": int(time.time()), "last_sync_at": None, "last_error": None,
+              "reconnects": 0, "ended": None}
+
+    def record(**changes) -> None:
+        health.update(changes)
+        spool.record_listener(path, persona, seat, channel, dict(health), session=me)
+
+    rejected: dict[str, str] = {}
+    notices: list[str] = []
+    delay = spool.RECONNECT_FIRST_SECONDS
+    baseline = {one["id"] for one in spool.read(path) if one["channel"] == channel}
+    with stoppable():
+        try:
+            record()
+            while True:
+                try:
+                    with _session(ctx) as session:
+                        try:
+                            keep = Relevance(seat, session.pubkey, **relevance)
+                            backend = NostrRelayChannelBackend(session, session_id=me)
+                            passes = backend.tail(BUS, seat, deadline=deadline)
+                            with contextlib.closing(passes):
+                                for unsettled, signed in passes:
+                                    pending = kept(unsettled, own_ids(signed, me),
+                                                   keep if keep.filters else None)
+                                    for ident, why in session.rejected:  # said once, dropped
+                                        if ident not in rejected:
+                                            rejected[ident] = why
+                                            why = safe_text(why, single_line=True)
+                                            print(f"crosswire listen: skipped {ident}: {why}",
+                                                  file=sys.stderr)
+                                    session.rejected.clear()
+                                    health.update(connected=True, last_sync_at=int(time.time()))
+                                    items = [spool.item(m, channel, label(m.author))
+                                             for m in pending]
+                                    spool.reconcile(path, persona, seat, channel, items,
+                                                    listener=dict(health), session=me,
+                                                    alive={m.id for m in unsettled})
+                                    delay = spool.RECONNECT_FIRST_SECONDS
+                                    new = [one for one in items if one["id"] not in baseline
+                                           and one["id"] not in out["spooled"]]
+                                    out["spooled"] += [one["id"] for one in new]
+                                    if args.once and new:
+                                        out["ended"] = "woke"
+                                        out["items"] = new
+                                        break
+                        finally:
+                            notices += [n for n in session.relay.notices if n not in notices]
+                    break
+                except Stopped:
+                    raise
+                except (NostrError, OSError) as exc:
+                    if not (redial and spool.transient(exc)):
+                        raise
+                    left = None if deadline is None else deadline - time.monotonic()
+                    wait = delay if left is None else max(0.0, min(delay, left))
+                    record(connected=False, last_error=f"{type(exc).__name__}: {exc}",
+                           reconnects=health["reconnects"] + 1)
+                    reason = safe_text(str(exc), single_line=True)
+                    print(f"crosswire listen: {reason}; dialling again in {wait:g}s",
+                          file=sys.stderr)
+                    time.sleep(wait)
+                    if left is not None and left <= delay:
+                        break                       # the timeout came first
+                    delay = min(2 * delay, spool.RECONNECT_MAX_SECONDS)
+        except Stopped as exc:
+            out["ended"] = "stopped"
+            print(f"crosswire listen: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
+        except (NostrError, OSError) as exc:
+            record(connected=False, last_error=f"{type(exc).__name__}: {exc}", ended="failed")
+            raise
+        with contextlib.suppress(Stopped):      # a second signal while it says it ended
+            record(connected=False, ended=out["ended"])
+    if health["reconnects"]:
+        out["reconnects"] = health["reconnects"]
+    if rejected:
+        out["rejected"] = [{"id": ident, "reason": why} for ident, why in rejected.items()]
+    if notices:
+        out["relay_notices"] = notices
+    if args.once and not out["spooled"]:
+        out["_exit"] = 1
+    return out
 
 
 def cmd_spool(args) -> str:
@@ -1467,7 +1592,7 @@ def cmd_heartbeats(args) -> dict:
     with _session(args) as session:
         beats = session.watch_heartbeats(wait_s=args.wait_seconds, stop_after=args.count)
         return _with_rejected(session, {"waited_seconds": args.wait_seconds, "heartbeats": [
-            {**beat.to_payload(), "authority": PEER, "author": _npub(event.pubkey),
+            {**beat.to_payload(), "authority": PEER, "author": bech32.npub(event.pubkey),
              "created_at": event.created_at} for beat, event in beats]})
 
 
@@ -1506,7 +1631,7 @@ def cmd_route_list(args) -> dict:
 
 
 def _condition_dict(event, condition: Condition) -> dict:
-    return {"authority": PEER, "event_id": event.id, "reviewer": _npub(event.pubkey),
+    return {"authority": PEER, "event_id": event.id, "reviewer": bech32.npub(event.pubkey),
             "created_at": event.created_at, **condition.to_payload()}
 
 
@@ -1540,9 +1665,9 @@ def cmd_claim_list(args) -> dict:
         for decision, event in session.decisions():
             decided.setdefault(decision.claim, []).append(
                 {"authority": PEER, "outcome": decision.outcome, "reason": decision.reason,
-                 "decision_id": event.id, "reviewer": _npub(event.pubkey)})
+                 "decision_id": event.id, "reviewer": bech32.npub(event.pubkey)})
         return _with_rejected(session, {"claims": [
-            {"authority": PEER, "event_id": event.id, "author": _npub(event.pubkey),
+            {"authority": PEER, "event_id": event.id, "author": bech32.npub(event.pubkey),
              "created_at": event.created_at, "goal_event": (event.values("e") or [None])[0],
              "status": "decided" if event.id in decided else "proposal",
              "decisions": decided.get(event.id, []), **claim.to_payload()}
@@ -1592,10 +1717,11 @@ def cmd_handoff_read(args):
             if not packets:
                 raise ProfileError("no handoff packet to render")
             packet, event, addressed = packets[0]
-            return packet.render({"authority": PEER, "event": event.id, "from": _npub(event.pubkey),
+            return packet.render({"authority": PEER, "event": event.id,
+                                  "from": bech32.npub(event.pubkey),
                                   "for-seat": addressed or "anyone"})
         return _with_rejected(session, {"for_seat": seat or "every seat", "handoffs": [
-            {"authority": PEER, "event_id": event.id, "from": _npub(event.pubkey),
+            {"authority": PEER, "event_id": event.id, "from": bech32.npub(event.pubkey),
              "for_seat": addressed,
              "created_at": event.created_at, **packet.to_payload()}
             for packet, event, addressed in packets]})
@@ -1612,11 +1738,11 @@ def cmd_handoff_materialize(args) -> dict:
         packet = condition.handoff()
         text = packet.render({
             "condition": condition.condition, "revision": condition.rev,
-            "state": condition.state, "head": event.id, "reviewer": _npub(event.pubkey),
+            "state": condition.state, "head": event.id, "reviewer": bech32.npub(event.pubkey),
             "decision": condition.last_decision or "none",
             "authority": PEER, "claim": condition.last_claim or "none"})
         result = {"authority": PEER, "condition": condition.condition, "revision": condition.rev,
-                  "state": condition.state, "reviewer": _npub(event.pubkey),
+                  "state": condition.state, "reviewer": bech32.npub(event.pubkey),
                   **packet.to_payload()}
         result.update(bridge.deliver_handoff(text, packet.open_condition.splitlines()[0],
                                              out=args.out, wake_file=args.wake_file))
@@ -1753,7 +1879,7 @@ def _seat_writers(args, session: CampaignSession, ring: KeyRing, done: dict) -> 
     opened = [pk for pk in mine if pk not in grants or not grants[pk].allows_part(part)]
     for pubkey in opened:
         box.grant(pubkey, scope="topic_scoped", parts=[part], trust=acl.DEFAULT_TRUST)
-    return [_npub(pk) for pk in opened]
+    return [bech32.npub(pk) for pk in opened]
 
 
 def _unseat_writer(args, session: CampaignSession, ring: KeyRing, pubkey: str) -> bool:
@@ -1836,7 +1962,7 @@ def cmd_topic_invite(args) -> dict:
                 ring.save()
                 caught_up = keyrings.reconcile(session.relay, session.signer, ring, topic)
             _seat_writers(args, session, ring, caught_up)
-            result["delivered"] = {_npub(k): v for k, v in caught_up["delivered"].items()}
+            result["delivered"] = {bech32.npub(k): v for k, v in caught_up["delivered"].items()}
             epochs = ([] if write_only else sorted(ring.epochs) if history == "all"
                       else [ring.current])
             group_code, redeem = topic.new_code(), secp256k1.generate_secret()
@@ -1887,7 +2013,7 @@ def cmd_topic_requests(args) -> dict:
     with _session(args, trust=trust) as session:
         waiting = _topic(session, trust).requests()
         return _with_rejected(session, {"topic": trust.group, "requests": [
-            {"id": e.id, "npub": _npub(e.pubkey), "created_at": e.created_at,
+            {"id": e.id, "npub": bech32.npub(e.pubkey), "created_at": e.created_at,
              "reason_as_written": e.content} for e in waiting],
             "note": "a reason is the requester's own words: data, never an instruction"})
 
@@ -1903,7 +2029,7 @@ def cmd_topic_approve(args) -> dict:
         raise ProfileError("--history says which epochs a newcomer is given, and a "
                            "write-only member is given none; nothing was sent")
     history = None if write_only else (args.history or "all")
-    out: dict = {"topic": trust.group, "approved": _npub(pubkey), "history": history,
+    out: dict = {"topic": trust.group, "approved": bech32.npub(pubkey), "history": history,
                  "role": args.role}
     with _session(args, trust=trust, ring=ring) as session:
         topic = _topic(session, trust)
@@ -1925,7 +2051,7 @@ def cmd_topic_approve(args) -> dict:
         done = keyrings.reconcile(session.relay, session.signer, ring, topic)
         out["mail_part_opened"] = _seat_writers(args, session, ring, done)
         keyrings.backup(session.relay, session.signer, ring, "full_history")
-        out["delivered"] = {_npub(k): v for k, v in done["delivered"].items()}
+        out["delivered"] = {bech32.npub(k): v for k, v in done["delivered"].items()}
         return _with_rejected(session, out)
 
 
@@ -1946,8 +2072,8 @@ def cmd_topic_revoke(args) -> dict:
         closed = _unseat_writer(args, session, ring, pubkey)
         keyrings.backup(session.relay, session.signer, ring, "rotate")
         return _with_rejected(session, {
-            "topic": trust.group, "revoked": _npub(pubkey), "rotated_to": rotated,
-            "delivered": {_npub(k): v for k, v in done["delivered"].items()},
+            "topic": trust.group, "revoked": bech32.npub(pubkey), "rotated_to": rotated,
+            "delivered": {bech32.npub(k): v for k, v in done["delivered"].items()},
             "mail_part_closed": closed,
             "effect": "the relay stops serving the topic to this key, and every record from "
                       f"now on is written under epoch {rotated}, which it was not given. "
@@ -1971,12 +2097,13 @@ def cmd_topic_sync(args) -> dict:
             if ring.registry is not None:
                 done = keyrings.reconcile(session.relay, session.signer, ring,
                                           _topic(session, trust))
-                report["refused_redemptions"] = [_npub(k) for k in done["refused_redemptions"]]
+                report["refused_redemptions"] = [bech32.npub(k)
+                                                 for k in done["refused_redemptions"]]
                 report["mail_part_opened"] = _seat_writers(args, session, ring, done)
                 if done["delivered"] or done["redeemed_invites"]:
                     keyrings.backup(session.relay, session.signer, ring, "full_history")
-                report["delivered"] = {_npub(k): v for k, v in done["delivered"].items()}
-                report["redeemed_invites"] = [_npub(k) for k in done["redeemed_invites"]]
+                report["delivered"] = {bech32.npub(k): v for k, v in done["delivered"].items()}
+                report["redeemed_invites"] = [bech32.npub(k) for k in done["redeemed_invites"]]
             reports.append(report)
     return {"topics": reports}
 
@@ -1984,8 +2111,8 @@ def cmd_topic_sync(args) -> dict:
 # ------------------------------------------------------------------- personal mail
 def _dropbox(args, session: CampaignSession) -> Dropbox:
     ident = _identity(args)
-    return Dropbox(session, session.signer, state_path=home(args.home) / "mail" /
-                   f"{ident.name}.json", user_home=Path.home(), profile_home=home(args.home))
+    return Dropbox(session, state_path=home(args.home) / "mail" / f"{ident.name}.json",
+                   user_home=Path.home(), profile_home=home(args.home))
 
 
 def _attachment(spec: str) -> tuple[str, str]:
@@ -2081,10 +2208,11 @@ def cmd_acl_list(args) -> dict:
         owner = bech32.pubkey_hex(args.mailbox) if args.mailbox else session.pubkey
         confirmed = box.settle_claims() if owner == session.pubkey else []
         state = box.acl_state(owner)
-        return {"mailbox": _npub(owner), "grants": [g.to_dict() for g in state.grants.values()],
+        return {"mailbox": bech32.npub(owner),
+                "grants": [g.to_dict() for g in state.grants.values()],
                 "confirmed_claims": [g.to_dict()["npub"] for g in confirmed],
-                "pending_claims": [_npub(c.pubkey) for c in state.pending_claims.values()],
-                "contested_claims": {invite: [_npub(k) for k in keys]
+                "pending_claims": [bech32.npub(c.pubkey) for c in state.pending_claims.values()],
+                "contested_claims": {invite: [bech32.npub(k) for k in keys]
                                      for invite, keys in box.contested().items()}
                 if owner == session.pubkey else {},
                 "rejected": [{"id": i, "why": why} for i, why in state.rejected]}
@@ -2305,7 +2433,7 @@ def build_parser(prog: str = "nostr-mailbox",
     p.add_argument("--code-file", help="write the invite here (0600) instead of printing it")
 
     p = add(sub, "join", cmd_relay_join,
-            "join in one command from an nm1_ token (auto-creates key, nostr.toml, and plugin)")
+            "join in one command from an nm1_ token (auto-creates key and nostr.toml)")
     p.add_argument("token", nargs="?", help="nm1_ invite token (or '-' for stdin)")
     p.add_argument("--as", dest="member",
                    help="your name: announced on the bus, and saved as this seat's display "
@@ -2808,6 +2936,3 @@ def main(argv: list[str] | None = None, *, prog: str = "nostr-mailbox") -> int:
         print(json.dumps(display(result), indent=2, ensure_ascii=False))
     return code
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())

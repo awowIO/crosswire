@@ -421,9 +421,15 @@ def who(env: Mapping[str, str] = os.environ, *, session: str | None = None,
     return {key: value for key, value in found.items() if value}
 
 
+def switched_on(name: str, env: Mapping[str, str] = os.environ) -> bool:
+    """An opt-out a person sets by hand (CROSSWIRE_NO_META, CROSSWIRE_NO_WATCHER,
+    CROSSWIRE_NO_TELEMETRY): on when set to anything but empty, 0, false or no."""
+    return (env.get(name) or "").strip().lower() not in ("", "0", "false", "no")
+
+
 def suppressed(env: Mapping[str, str] = os.environ, *, flag: bool = False) -> bool:
-    """`--no-meta`, or CROSSWIRE_NO_META set to anything but empty, 0, false or no."""
-    return flag or (env.get(NO_META_ENV) or "").strip().lower() not in ("", "0", "false", "no")
+    """`--no-meta`, or CROSSWIRE_NO_META switched on."""
+    return flag or switched_on(NO_META_ENV, env)
 
 
 def sent_keys(env: Mapping[str, str] = os.environ) -> tuple[str, ...]:

@@ -6,6 +6,7 @@
                minting), NIP-11, RelayAdmin (ncli)
     groups     NIP-29 topics: create, admit, remove, invite codes, join requests
     keyring    the Topic Epoch Key Ring: delivery, sync, the keeper
+    giftwrap   NIP-59 rumor, seal (13) and gift wrap (1059), which deliver epoch keys
     pairwise   agent-mailbox envelopes (4410/4411), seals (4412), seat certs (34410)
     acl        mailbox grants, revokes, one-time invites and BIP-340 claim proofs
     mailbox    personal dropboxes: quarantine, the human gate, 0600 file staging

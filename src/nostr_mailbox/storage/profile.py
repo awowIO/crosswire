@@ -12,8 +12,9 @@ Three storage lifecycles keep the relay small (NIP-01 kind ranges):
   messages, acks and seals. Kept, because each is a fact somebody may have to prove.
 
 The kind numbers are the assignments proposed in the private-relay report (`8880`–
-`8890`, `28880`, `38880`–`38882`), plus two this module adds in the same blocks:
-`8891` for a mailbox message and `38883` for a seat checkpoint head.
+`8890`, `28880`, `38880`–`38882`), plus four this module adds in the same blocks:
+`8891` for a mailbox message, `8892` for epoch keys (a NIP-59 rumor only), `8893` for
+an invite grant and `38883` for a seat checkpoint head.
 
 A signature proves who wrote a record. It never proves the writer was allowed to.
 `Trust` is the campaign's answer to "allowed": the pinned relay, the operator keys, and
@@ -33,21 +34,20 @@ from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlsplit
 
-from ..cli.output import safe_text
 from ..crypto import bech32, nip44
-from ..crypto.event import Event, InvalidEvent, NostrError, verify_event
-from ..protocol import transport
+from ..crypto.event import HEX64, Event, InvalidEvent, verify_event
+from ..errors import NostrError
+from ..output import safe_text
+from ..switches import enabled
 from . import vault
 from ._files import PRIVATE
 
 SCHEMA = "cf.campaign/1"
 TRUST_SCHEMA = "cf.transport/1"
-TRANSPORT_FILE = "nostr.toml"           # the conventional name of a campaign's declaration
 # The report's cap on one complete serialized campaign event. A body that does not fit
 # belongs in a blob; the event then carries its sha256.
 MAX_EVENT_BYTES = 16_384
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _GROUP = re.compile(r"^[A-Za-z0-9_-]{1,64}$")       # NIP-29: a-z0-9-_ group ids
 _EPOCH = re.compile(r"^[1-9][0-9]{0,8}$")
 EVERY_SEAT = "*"
@@ -170,7 +170,7 @@ class EpochKeys:
         for epoch, key in self.epochs.items():
             if type(epoch) is not int or epoch < 1:
                 raise ProfileError(f"epoch {epoch!r} is not an integer from 1")
-            if not isinstance(key, str) or not _HEX64.fullmatch(key):
+            if not isinstance(key, str) or not HEX64.fullmatch(key):
                 raise ProfileError(f"the key of epoch {epoch} is not 64 lowercase hex")
         if self.current not in self.epochs:
             raise ProfileError(f"current epoch {self.current} is not among the held "
@@ -208,9 +208,10 @@ class Trust:
     reviewer_pubkeys: frozenset[str] = frozenset()   # may also decide claims
     allow_cleartext: bool = False            # ws:// or http:// beyond loopback
     relay_auth_url: str | None = None        # the relay's own name for itself, if not `relay`
-    # 32-byte NIP-44 v2 campaign key (64 hex or nsec). A secret: never in a repr.
+    # 32-byte NIP-44 v2 campaign key (64 hex). A secret: never in a repr.
     campaign_key: str | None = field(default=None, repr=False)
-    # The epoch keyring this campaign is encrypted with (`<home>/keyrings/<name>.json`).
+    # The epoch keyring this campaign is encrypted with
+    # (`<home>/keyrings/<persona>/<name>.json`).
     # Declared, so a seat that has not loaded it refuses to write rather than writing
     # in plaintext or under a stale epoch.
     keyring: str | None = None
@@ -240,13 +241,13 @@ class Trust:
         if self.mcp_persona is not None:
             slug(self.mcp_persona, "mcp_persona")
         if self.campaign_key is not None and (not isinstance(self.campaign_key, str)
-                                              or not _HEX64.fullmatch(self.campaign_key)):
-            raise ProfileError("campaign_key must be 64 lowercase hex characters (or nsec1…)")
+                                              or not HEX64.fullmatch(self.campaign_key)):
+            raise ProfileError("campaign_key must be 64 lowercase hex characters")
         for name in ("vpn_only", "require_encryption"):
             flag = getattr(self, name)
             if type(flag) is not bool:
                 raise ProfileError(f"{name} must be true or false")
-            object.__setattr__(self, name, transport.enabled(f"CROSSWIRE_{name.upper()}", flag))
+            object.__setattr__(self, name, enabled(f"CROSSWIRE_{name.upper()}", flag))
         if self.relay_pubkey is not None:
             if not isinstance(self.relay_pubkey, str):
                 raise ProfileError("relay_pubkey must be an npub or hex key")
@@ -271,7 +272,7 @@ class Trust:
             raise ProfileError("invite_pubkeys must be scoped to one topic keyring")
         for roster in self._ROSTERS:
             for key in getattr(self, roster):
-                if not isinstance(key, str) or not _HEX64.fullmatch(key):
+                if not isinstance(key, str) or not HEX64.fullmatch(key):
                     raise ProfileError(f"{roster} key {key!r} is not 64 lowercase hex "
                                        "characters")
 
@@ -339,11 +340,8 @@ class Trust:
         ck = raw.get("campaign_key")
         if ck is not None:
             if not isinstance(ck, str):
-                raise ProfileError(f"{source}: campaign_key must be a 64-hex or nsec1… string")
-            try:
-                ck = bech32.privkey_hex(ck) if ck.startswith("nsec1") else ck.lower()
-            except bech32.Bech32Error as exc:
-                raise ProfileError(f"{source}: campaign_key: {exc}") from exc
+                raise ProfileError(f"{source}: campaign_key must be a 64-hex string")
+            ck = ck.lower()
         try:
             return cls(relay=raw["relay"], campaign=raw["campaign"], group=raw.get("group"),
                        blossom=raw.get("blossom"), relay_auth_url=raw.get("relay_auth_url"),
@@ -577,7 +575,7 @@ def _line(value, what: str) -> str:
 
 
 def _digest(value, what: str) -> str:
-    if not isinstance(value, str) or not _HEX64.fullmatch(value):
+    if not isinstance(value, str) or not HEX64.fullmatch(value):
         raise ProfileError(f"{what} must be a sha256 in lowercase hex")
     return value
 
@@ -993,7 +991,7 @@ def verify_directive(raw, trust: Trust) -> Directive:
                                 f"({int(Kind.DIRECTIVE)})")
     if event.pubkey not in trust.operator_pubkeys:
         raise DirectiveRejected(
-            f"signed by {bech32.encode(bech32.NPUB, bytes.fromhex(event.pubkey))}, which is "
+            f"signed by {bech32.npub(event.pubkey)}, which is "
             f"not one of the {len(trust.operator_pubkeys)} operator key(s) of campaign "
             f"{trust.campaign!r}")
     try:

@@ -31,7 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from ..crypto.event import NostrError
+from ..crypto.event import HEX64
+from ..errors import NostrError
 from ..protocol import ws
 from ..protocol.relay import (
     EVENT_ENVELOPE_BYTES,
@@ -60,7 +61,6 @@ RELAY_UID = 65532
 # timestamp here has, and nothing beside the image pull and the TLS certificate a cold
 # start waits for. The bound that matters is the caller's timeout.
 GATE_POLL_S = 1.0
-SIGNING_KEY = re.compile(r"^[0-9a-f]{64}$")
 # A DNS name or an IP literal, with an optional port: what Caddy serves as its site
 # address and the relay puts in `wss://…`. Nothing a .env line could be broken by.
 _HOST = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)"
@@ -357,7 +357,7 @@ def _plan_env(path: Path, host: str, *, force: bool) -> Step:
     held_text = path.read_text()
     held = read_env(held_text)
     key, named = held.get("RELAY_SIGNING_KEY"), held.get("RELAY_HOST")
-    if key and not SIGNING_KEY.fullmatch(key):
+    if key and not HEX64.fullmatch(key):
         raise SelfHostError(
             f"{path} holds a RELAY_SIGNING_KEY that is not 64 lowercase hex characters. "
             "init never replaces a signing key, even with --force: fix or move that file "

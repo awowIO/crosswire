@@ -53,9 +53,9 @@ nostr-mailbox join --code-file team.token
 nostr-mailbox relay check
 ```
 
-On a relay configured with `memberClaims: true`, an admitted member can omit `--admin`
-to mint an invite over the WebSocket. The bundled relay configuration uses admin-issued
-invites. Set `--code-file` to keep the bearer token out of terminal output.
+On a relay configured with `memberClaims: true`, as the bundled relay configuration is,
+an admitted member can omit `--admin` to mint an invite over the WebSocket. Set
+`--code-file` to keep the bearer token out of terminal output.
 
 ### Enroll with a separate trust file
 

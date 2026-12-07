@@ -45,10 +45,11 @@ deliberately. An urgency of `blocker` is the operator's alone: an item whose aut
 not on the campaign's operator roster (`operator_signed`, set by the writer from the
 signed event) is kept and read back as `action` at most.
 
-This module imports only lightweight presentation, file and environment helpers at the top:
-the skill launcher (`scripts/nostr_mailbox.py`) runs `spool` from it without loading the
-rest of the package, because a harness runs it after every tool call. `listen` imports
-the relay side when it starts."""
+This module imports only lightweight presentation, file and environment helpers: the
+skill launcher (`scripts/nostr_mailbox.py`) runs `spool` from it without loading the rest
+of the package, because a harness runs it after every tool call. `listen` itself, which
+needs the relay side, is the CLI's (`cli.commands.cmd_listen`); what it and the MCP
+watcher share is here."""
 from __future__ import annotations
 
 import argparse
@@ -56,15 +57,13 @@ import contextlib
 import json
 import os
 import re
-import signal
 import sys
-import threading
 import time
 from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 
-from ..cli.output import PEER, display, safe_text
 from ..errors import NostrError
+from ..output import PEER, display, safe_text
 from . import origin
 from ._files import PRIVATE, make_private_dirs, write_private
 
@@ -75,8 +74,7 @@ HOME_ENV, DEFAULT_HOME = "NOSTR_MAILBOX_HOME", "~/.config/nostr-mailbox"
 IDENTITY_ENV, SEAT_ENV, DEFAULT_NAME = "NOSTR_MAILBOX_IDENTITY", "NOSTR_MAILBOX_SEAT", "default"
 URGENCIES = ("fyi", "action", "blocker")            # backend.URGENCIES, least first
 FORMATS = ("hook", "json", "text")
-# The v0.3 contract's bounds: a preview of at most 120 characters, and a hook that names
-# at most five items and counts the rest.
+# The v0.3 contract's bound: a preview of at most 120 characters.
 PREVIEW_CHARS = 120
 ITEM_FIELDS = ("id", "channel", "from", "at", "kind", "subject", "to", "urgency", "reply_to",
                "preview", "nudged_at")
@@ -86,7 +84,6 @@ PEER_URGENCY_CAP = "action"
 # The v0.4 contract's reconnect backoff: the first redial after 1 second, each next one
 # after twice as long, never more than 30 seconds apart.
 RECONNECT_FIRST_SECONDS, RECONNECT_MAX_SECONDS = 1.0, 30.0
-ENDINGS = ("timed_out", "stopped", "woke", "failed")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")   # a persona's and a seat's own rule
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -103,10 +100,6 @@ def host() -> str:
 class SpoolError(NostrError):
     """A spool this seat cannot use: a bad persona or seat name, or a file that is not a
     spool."""
-
-
-class Stopped(NostrError):
-    """`listen` was asked to stop (SIGINT, SIGTERM)."""
 
 
 # ------------------------------------------------------------------------- the file
@@ -408,7 +401,7 @@ def render(chosen: list[dict], fmt: str, health: list[dict] = ()) -> tuple[str, 
 
 
 def show(root: str | Path, persona: str, seat: str, *, fmt: str = "hook",
-         least: str = "action", mark_seen: bool = False, clock=time.time,
+         least: str = "action", mark_seen: bool = False,
          session: str | None = None) -> str:
     """What `crosswire spool` prints: "" when there is no spool or nothing in it to
     surface. With `session`, that session's spool and the seat's are read as one. A hook
@@ -422,7 +415,7 @@ def show(root: str | Path, persona: str, seat: str, *, fmt: str = "hook",
     docs = [(path, found) for path in paths if (found := _document(path)) is not None]
     if not docs:
         return ""
-    stamp = int(clock())
+    stamp = int(time.time())
     merged: dict[str, dict] = {}
     for _, found in docs:
         for one in found["items"]:
@@ -466,7 +459,7 @@ def _mark(docs: list[tuple[Path, dict]], ids: set[str], down: set[tuple], stamp:
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """The `spool` command's own flags, shared by the CLI and the launcher's fast path."""
     parser.add_argument("--format", choices=FORMATS, default="hook",
-                        help="hook: one line per item, at most 5 and a count of the rest "
+                        help="hook: a count badge of what is new, and nothing a peer wrote "
                              "(default); json; text (both with each listener's health)")
     parser.add_argument("--urgency", choices=URGENCIES, default="action",
                         help="the least urgency shown: blocker shows blockers only, fyi "
@@ -500,27 +493,7 @@ def main(argv: list[str] | None = None, *, prog: str = "crosswire spool") -> int
     return 0
 
 
-# ------------------------------------------------------------------------ listen
-@contextlib.contextmanager
-def _stoppable() -> Iterator[None]:
-    """SIGINT and SIGTERM raise `Stopped` while this holds (in the main thread, the only
-    one a signal handler runs in), even where the shell that started it ignores SIGINT,
-    as one does for a background job; the previous handlers come back after."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def stop(signum, _frame):
-        raise Stopped(f"stopped by {signal.Signals(signum).name}")
-
-    saved = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        yield
-    finally:
-        for sig, handler in saved.items():
-            signal.signal(sig, handler)
-
-
+# ------------------------------------------------------------------ dialling again
 def transient(exc: BaseException) -> bool:
     """A failure that dialling again can mend: the connection dropped, could not be
     made, the relay stopped answering in time, or it asked this client to slow down
@@ -545,123 +518,3 @@ def transient(exc: BaseException) -> bool:
     return isinstance(exc, RelayError) and not isinstance(exc, (
         RelayRejected, HistoryTruncated, RelayProtocolError, EventTooLargeForRelay,
         RelayAdminError))
-
-
-def listen(args) -> dict:
-    """`crosswire listen`: see the module docstring. Ends when the timeout passes,
-    when a signal stops it, or, with `--once`, once an item that was not in the spool
-    when it started is there (exit 1 if the timeout passes first), whichever writer of
-    the spool put it there: an MCP server watching the same channel may spool it first.
-    `spooled` lists those ids, and a wake prints their spool `items` too. A dropped
-    connection is dialled again with backoff (`RECONNECT_FIRST_SECONDS` doubling to
-    `RECONNECT_MAX_SECONDS`) unless `--once` or `--no-reconnect`, which end on it with
-    the error."""
-    from ..cli import commands as cli
-    from ..mcp import server as mcp
-    from ..protocol.backend import BUS, NostrRelayChannelBackend, Relevance, kept, own_ids
-    from .identity import home
-    from .profile import Trust
-
-    root, persona, seat = home(args.home), args.identity, cli._seat(args)
-    me = origin.session_id(given=args.session_id)
-    path = spool_path(root, persona, seat, me)
-    call = mcp._Call(root=root, persona=persona, trust=args.trust, topic=args.topic_trust,
-                     timeout_seconds=args.timeout_seconds)
-    where = mcp._resolve(call, args.channel)
-    channel = where.topic or where.channel
-    if channel == BUS and call.trust:           # as a server started with no flags names it
-        plain = mcp._bus(mcp._Call(root=root, persona=persona))
-        channel = mcp._bus_id(call, Trust.load(call.trust).campaign, plain)
-    ctx = call.parse(["watch"], options=[("seat", seat)], scope=where.flags,
-                     positionals=[BUS])
-    relevance = {"for_me": not args.include_broadcasts, "kinds": cli._kinds(args),
-                 "session_id": me, "harness": origin.harness()}
-    label = mcp._labels(call)
-    deadline = None if args.listen_seconds is None else time.monotonic() + args.listen_seconds
-    redial = not (args.once or args.no_reconnect)
-    out: dict = {"channel": channel, "seat": seat, "spool": str(path), "spooled": [],
-                 "ended": "timed_out"}
-    if me is not None:
-        out["session_id"] = me
-    health = {"pid": os.getpid(), "host": host(), "connected": False,
-              "started_at": int(time.time()), "last_sync_at": None, "last_error": None,
-              "reconnects": 0, "ended": None}
-
-    def record(**changes) -> None:
-        health.update(changes)
-        record_listener(path, persona, seat, channel, dict(health), session=me)
-
-    rejected: dict[str, str] = {}
-    notices: list[str] = []
-    delay = RECONNECT_FIRST_SECONDS
-    baseline = {one["id"] for one in read(path) if one["channel"] == channel}
-    with _stoppable():
-        try:
-            record()
-            while True:
-                try:
-                    with cli._session(ctx) as session:
-                        try:
-                            keep = Relevance(seat, session.pubkey, **relevance)
-                            backend = NostrRelayChannelBackend(session, session_id=me)
-                            passes = backend.tail(BUS, seat, deadline=deadline)
-                            with contextlib.closing(passes):
-                                for unsettled, signed in passes:
-                                    pending = kept(unsettled, own_ids(signed, me),
-                                                   keep if keep.filters else None)
-                                    for ident, why in session.rejected:  # said once, dropped
-                                        if ident not in rejected:
-                                            rejected[ident] = why
-                                            why = safe_text(why, single_line=True)
-                                            print(f"crosswire listen: skipped {ident}: {why}",
-                                                  file=sys.stderr)
-                                    session.rejected.clear()
-                                    health.update(connected=True, last_sync_at=int(time.time()))
-                                    items = [item(m, channel, label(m.author)) for m in pending]
-                                    reconcile(path, persona, seat, channel, items,
-                                              listener=dict(health), session=me,
-                                              alive={m.id for m in unsettled})
-                                    delay = RECONNECT_FIRST_SECONDS
-                                    new = [one for one in items if one["id"] not in baseline
-                                           and one["id"] not in out["spooled"]]
-                                    out["spooled"] += [one["id"] for one in new]
-                                    if args.once and new:
-                                        out["ended"] = "woke"
-                                        out["items"] = new
-                                        break
-                        finally:
-                            notices += [n for n in session.relay.notices if n not in notices]
-                    break
-                except Stopped:
-                    raise
-                except (NostrError, OSError) as exc:
-                    if not (redial and transient(exc)):
-                        raise
-                    left = None if deadline is None else deadline - time.monotonic()
-                    wait = delay if left is None else max(0.0, min(delay, left))
-                    record(connected=False, last_error=f"{type(exc).__name__}: {exc}",
-                           reconnects=health["reconnects"] + 1)
-                    reason = safe_text(str(exc), single_line=True)
-                    print(f"crosswire listen: {reason}; dialling again in {wait:g}s",
-                          file=sys.stderr)
-                    time.sleep(wait)
-                    if left is not None and left <= delay:
-                        break                       # the timeout came first
-                    delay = min(2 * delay, RECONNECT_MAX_SECONDS)
-        except Stopped as exc:
-            out["ended"] = "stopped"
-            print(f"crosswire listen: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
-        except (NostrError, OSError) as exc:
-            record(connected=False, last_error=f"{type(exc).__name__}: {exc}", ended="failed")
-            raise
-        with contextlib.suppress(Stopped):      # a second signal while it says it ended
-            record(connected=False, ended=out["ended"])
-    if health["reconnects"]:
-        out["reconnects"] = health["reconnects"]
-    if rejected:
-        out["rejected"] = [{"id": ident, "reason": why} for ident, why in rejected.items()]
-    if notices:
-        out["relay_notices"] = notices
-    if args.once and not out["spooled"]:
-        out["_exit"] = 1
-    return out
