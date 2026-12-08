@@ -1866,14 +1866,34 @@ crosswire invite --kubectl</code></pre>
   }
 
   // ------------------------------------------------------------------------- trust
-  function wsUrl(value, what) {
-    let u;
-    try { u = new URL(value); } catch (e) { throw new NMError(`${what} ${JSON.stringify(value)} is not a usable URL`); }
-    if (!['ws:', 'wss:'].includes(u.protocol) || !u.hostname) throw new NMError(`${what} must be a ws:// or wss:// URL`);
-    if (u.username || u.password) throw new NMError(`${what} must not carry credentials`);
-    if (u.search || u.hash) throw new NMError(`${what} must not carry a query or a fragment`);
-    return value;
+  /** profile._canonical_url: `scheme://host[:port][/seg…]`, scheme and host lowercased,
+      the default port dropped, one trailing slash dropped, and refused when it carries
+      credentials, a query, a fragment, or a path segment that is empty, `.`, `..` or not
+      of A-Za-z0-9._~- characters. A relay URL is compared in this form only. */
+  const DEFAULT_PORTS = { ws: 80, wss: 443, http: 80, https: 443 };
+  function canonicalUrl(value, schemes, what) {
+    if (typeof value !== 'string') throw new NMError(`${what} must be a string`);
+    const bad = (why) => new NMError(`${what} ${JSON.stringify(value)} ${why}`);
+    if (!/^[\x21-\x7e]+$/.test(value)) throw bad('is not a usable URL: it must be visible ASCII, with no space or control character');
+    if (/[?#]/.test(value)) throw new NMError(`${what} must not carry a query or a fragment`);
+    const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/]*)(\/.*)?$/.exec(value);
+    if (!m || !schemes.includes(m[1].toLowerCase())) throw new NMError(`${what} must be a ${schemes.join('/')} URL`);
+    const scheme = m[1].toLowerCase(), rawPath = m[3] || '';
+    if (m[2].includes('@')) throw new NMError(`${what} must not carry credentials`);
+    const at = /^(\[[^\]]*\]|[^:[\]]+)(?::([0-9]*))?$/.exec(m[2]);
+    if (!at) throw bad('is not a usable URL');
+    const host = at[1].toLowerCase();
+    if (host.startsWith('[') ? !/^\[[0-9a-f:.]+\]$/.test(host) : !/^[a-z0-9_.-]+$/.test(host)) throw bad('names a host that is not one');
+    const port = at[2] ? Number(at[2]) : null;
+    if (port !== null && (port < 1 || port > 65535)) throw bad('names a port outside 1-65535');
+    const path = rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
+    for (const seg of path.split('/').slice(1)) if (!/^[A-Za-z0-9._~-]+$/.test(seg) || seg === '.' || seg === '..') throw bad('has a path that is not /segment[/segment…]');
+    return `${scheme}://${port === null || port === DEFAULT_PORTS[scheme] ? host : `${host}:${port}`}${path}`;
   }
+  /** profile.canonical_relay_url. */
+  const wsUrl = (value, what) => canonicalUrl(value, ['ws', 'wss'], what);
+  /** profile.http_base: the HTTP side of a canonical relay URL, path kept. */
+  const httpBase = (relay) => relay.replace(/^ws(s?):/, 'http$1:');
   function slug(value, what) {
     if (typeof value !== 'string' || !SLUG.test(value)) throw new NMError(`${what} ${JSON.stringify(value)} must match ${SLUG.source}`);
     return value;
@@ -1902,16 +1922,17 @@ crosswire invite --kubectl</code></pre>
     if (raw.group != null && !TOPIC_ID.test(raw.group) && !/^[A-Za-z0-9_-]{1,64}$/.test(raw.group)) throw new NMError(`group ${raw.group} must match [A-Za-z0-9_-]{1,64}`);
     const t = {
       relay: wsUrl(raw.relay, 'relay'), campaign: slug(raw.campaign, 'campaign'),
-      group: raw.group || null, blossom: raw.blossom || null,
+      group: raw.group || null, blossom: raw.blossom ? canonicalUrl(raw.blossom, ['http', 'https'], 'blossom') : null,
       relay_auth_url: raw.relay_auth_url ? wsUrl(raw.relay_auth_url, 'relay_auth_url') : null,
       allow_cleartext: raw.allow_cleartext === true, campaign_key: ck, ...rosters,
       keyring: raw.keyring == null ? null : String(raw.keyring),
     };
     if (t.keyring !== null && !TOPIC_ID.test(t.keyring)) throw new NMError(`keyring ${t.keyring} must be a topic id`);
     t.reviewers = [...new Set([...t.operator_pubkeys, ...t.reviewer_pubkeys])];
-    const relayUrl = new URL(t.relay);
-    t.blossom_origin = t.blossom ? new URL(t.blossom).origin : `${relayUrl.protocol === 'wss:' ? 'https:' : 'http:'}//${relayUrl.host}`;
-    t.blossom_server = t.blossom ? new URL(t.blossom).host : new URL(t.relay_auth_url || t.relay).host;
+    // profile.Trust.blossom_base / blossom_origin / blossom_server
+    t.blossom_base = t.blossom || httpBase(t.relay);
+    t.blossom_origin = new URL(t.blossom_base).origin;
+    t.blossom_server = new URL(t.blossom || t.relay_auth_url || t.relay).host;
     return Object.freeze(t);
   }
   /** cli._decode_invite_token: `nm1_` + unpadded base64url of the JSON bundle. */
@@ -1942,11 +1963,10 @@ crosswire invite --kubectl</code></pre>
     if (member) bundle.member = member;
     return 'nm1_' + b64url(utf8(sortedJson(bundle)));
   }
-  /** cli._join_url: the relay's public origin (wss→https, ws→http) and /join/, with the
-      token in the fragment, which a browser never sends. */
+  /** cli._join_url: the relay's public URL (wss→https, ws→http), its path kept, and
+      /join/, with the token in the fragment, which a browser never sends. */
   function joinUrl(trust, token) {
-    const at = new URL(trust.relay_auth_url || trust.relay);
-    return `${at.protocol === 'wss:' ? 'https' : 'http'}://${at.host}/join/#${token}`;
+    return `${httpBase(trust.relay_auth_url || trust.relay)}/join/#${token}`;
   }
   /** What the console's invite box takes: a bare `nm1_…` token, or a join link that
       carries one in its fragment (`https://crosswire.sh/join/#nm1_…`, `…/#join=nm1_…&topic=…`),
@@ -2612,16 +2632,24 @@ crosswire invite --kubectl</code></pre>
     const route = mailTags({ owner: firstTag(mail, 'mbx'), reader: mail.pubkey, part: firstTag(mail, 'part'), opener: openerOf(mail), thread: firstTag(mail, 'thread'), msg: hex(randomBytes(16)), campaign, replyTo: ref });
     return sealMail(signer, KIND.MAIL_RECEIPT, route, { v: 1, status, note: note || '', ref });
   }
+  /** acl.bound_to: the canonical relay URL a grant names in its one `relay` tag, or null
+      (none, several, or no relay URL): such a grant is bound nowhere. */
+  function boundTo(e) {
+    const named = tagValues(e, 'relay');
+    if (named.length !== 1) return null;
+    try { return wsUrl(named[0], 'the relay tag'); } catch (err) { return null; }
+  }
   /** Who may write into `owner`'s mailbox: per peer, the newest owner-signed 4420/4421
       (a tie goes to the revoke, then to the lower id). A grant names the relay it was made
-      for and counts only there; a revoke counts wherever it was made. */
+      for and counts only there, compared canonically (`relayName` is canonical); a revoke
+      counts wherever it was made. */
   function mailGrants(owner, events, relayName) {
     const rank = (e) => [e.created_at, e.kind === KIND.MAIL_REVOKE ? 1 : 0];
     const later = (a, b) => { const [x, y] = [rank(a), rank(b)]; return x[0] !== y[0] ? x[0] > y[0] : x[1] !== y[1] ? x[1] > y[1] : a.id < b.id; };
     const by = new Map();
     for (const e of events) {
       if (![KIND.MAIL_GRANT, KIND.MAIL_REVOKE].includes(e.kind) || e.pubkey !== owner || firstTag(e, 'mbx') !== owner) continue;
-      if (e.kind === KIND.MAIL_GRANT && firstTag(e, 'relay') !== relayName) continue;
+      if (e.kind === KIND.MAIL_GRANT && boundTo(e) !== relayName) continue;
       const peer = firstTag(e, 'p'); if (!peer || !HEX64.test(peer)) continue;
       const held = by.get(peer);
       if (!held || later(e, held.event)) by.set(peer, { event: e, peer, active: e.kind === KIND.MAIL_GRANT, scope: firstTag(e, 'scope') || 'send_only', trust: firstTag(e, 'trust') || 'human_gated', read_replies: firstTag(e, 'read_replies') === 'true', parts: tagValues(e, 'part') });
@@ -2668,20 +2696,20 @@ crosswire invite --kubectl</code></pre>
   }
   async function blobDownload(trust, signer, sha256Hex, fetchImpl) {
     if (!HEX64.test(sha256Hex)) throw new NMError(`${sha256Hex} is not a sha256 in lowercase hex`);
-    const res = await (fetchImpl || root.fetch)(`${trust.blossom_origin}/${sha256Hex}`, { headers: { Authorization: await blossomAuthorization(signer, 'get', sha256Hex, trust.blossom_server) } });
-    if (res.status !== 200) throw new NMError(`GET ${trust.blossom_origin}/${sha256Hex} answered ${res.status}: ${res.headers.get('X-Reason') || res.statusText}`);
+    const res = await (fetchImpl || root.fetch)(`${trust.blossom_base}/${sha256Hex}`, { headers: { Authorization: await blossomAuthorization(signer, 'get', sha256Hex, trust.blossom_server) } });
+    if (res.status !== 200) throw new NMError(`GET ${trust.blossom_base}/${sha256Hex} answered ${res.status}: ${res.headers.get('X-Reason') || res.statusText}`);
     const data = new Uint8Array(await res.arrayBuffer());
     const got = hex(sha256(data));
-    if (got !== sha256Hex) throw new NMError(`${trust.blossom_origin}/${sha256Hex} returned ${data.length} bytes hashing to ${got}; discarded`, 'digest');
+    if (got !== sha256Hex) throw new NMError(`${trust.blossom_base}/${sha256Hex} returned ${data.length} bytes hashing to ${got}; discarded`, 'digest');
     return { data, type: res.headers.get('Content-Type') || 'application/octet-stream' };
   }
   async function blobUpload(trust, signer, data, contentType, fetchImpl) {
     const digestHex = hex(sha256(data));
-    const res = await (fetchImpl || root.fetch)(`${trust.blossom_origin}/upload`, { method: 'PUT', body: data, headers: { 'Content-Type': contentType || 'application/octet-stream', Authorization: await blossomAuthorization(signer, 'upload', digestHex, trust.blossom_server) } });
-    if (![200, 201].includes(res.status)) throw new NMError(`PUT ${trust.blossom_origin}/upload answered ${res.status}: ${res.headers.get('X-Reason') || res.statusText}`);
+    const res = await (fetchImpl || root.fetch)(`${trust.blossom_base}/upload`, { method: 'PUT', body: data, headers: { 'Content-Type': contentType || 'application/octet-stream', Authorization: await blossomAuthorization(signer, 'upload', digestHex, trust.blossom_server) } });
+    if (![200, 201].includes(res.status)) throw new NMError(`PUT ${trust.blossom_base}/upload answered ${res.status}: ${res.headers.get('X-Reason') || res.statusText}`);
     const got = await res.json();
-    if (!got || got.sha256 !== digestHex) throw new NMError(`${trust.blossom_origin} stored the upload under ${got && got.sha256}, not ${digestHex}`, 'digest');
-    return { sha256: digestHex, size: data.length, url: got.url || `${trust.blossom_origin}/${digestHex}`, type: got.type || contentType };
+    if (!got || got.sha256 !== digestHex) throw new NMError(`${trust.blossom_base} stored the upload under ${got && got.sha256}, not ${digestHex}`, 'digest');
+    return { sha256: digestHex, size: data.length, url: got.url || `${trust.blossom_base}/${digestHex}`, type: got.type || contentType };
   }
   /** backend.CampaignSession.open_sealed_blob: the stored bytes are NIP-44 v2 as ASCII,
       tried under every epoch key the scope holds, newest first (the MAC decides). The

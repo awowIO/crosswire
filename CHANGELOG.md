@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- A relay URL has one canonical form, `scheme://host[:port][/path]` (lowercase scheme and
+  host, no default port, no trailing slash, unreserved path segments), given by
+  `profile.canonical_relay_url` (also `nostr_mailbox.canonical_relay_url`). `Trust` makes
+  its `relay`, `relay_auth_url` and `blossom` canonical when it is built, so a seat signs,
+  writes and declares only that form, and every comparison of relay URLs (mailbox grants
+  and invites, key rings, the org registry, a signer's relay pin, a pin against a token) is
+  made between canonical forms: a record written `wss://h/` or `wss://h:443` still names
+  `wss://h`. A path, `wss://h/wire`, is allowed; a query, fragment, percent escape, empty
+  or dot segment is refused. The Web Console page canonicalises the same way.
+- A relay may live under a path, as Crosswire does at `wss://<company>.<domain>/wire` behind
+  an edge that strips `/wire`. Join links keep the path (`https://h/wire/join/#nm1_…`).
+  Blobs go to `Trust.blossom_base`: the declared `blossom` (now allowed a path) or the
+  dialled relay URL with its path, wss→https; `BlossomClient` takes such a base and sends
+  `<base>/upload` and `<base>/<sha256>`, signing the host alone as its `server`.
+  `Trust.blossom_origin` is that base's scheme and host. The shipped `relay.yaml` names
+  `blossom.publicURL` (empty: ncli takes the scheme and host of NCLI_NIP11_URL).
+- `crosswire relay move --to <url> [--from <url>] [--dry-run]` moves one home onto the
+  relay's new public URL: it rewrites, atomically and only where they name the old URL,
+  the declarations (`relay_auth_url`, and `relay` when it is that URL too), the org
+  registry and the key rings, and publishes again on the new URL, with the same key and
+  terms, every mailbox grant this home's personas hold in force on the old one. Invites
+  are listed to be minted again, never carried over. `--dry-run` prints the plan as JSON.
+- `LoopbackRelay` takes a name with a path, still compares a NIP-42 relay tag with it
+  literally (as ncli does), and takes ncli's `blossom.publicURL` as `blossom_public_url`;
+  `LoopbackBlossom(path=…)` answers under a path. The real-ncli witnesses boot a second
+  relay under `/wire`, and their trust file is now written 0600, which `Trust.load` needs.
 - The package moved from `skills/nostr-mailbox/nostr_mailbox/` to `src/nostr_mailbox/`,
   grouped into `crypto`, `protocol`, `storage`, `mcp`, `console`, `cli` and `testing`
   (the README's repository map). The flat names (`nostr_mailbox.relay`, `.keyring`,

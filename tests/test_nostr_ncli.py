@@ -12,7 +12,10 @@ not fetch:
 
 Without the variable every witness here is SKIPPED, and nothing else in the suite
 proves agreement with ncli. The edges (Caddy, Traefik), the container image and a
-cluster are not exercised here either: the relay is dialled directly."""
+cluster are not exercised here either: the relay is dialled directly. A second relay
+(`wire`) is published under a path, `wss://relay.campaign.example/wire`, as a company
+origin publishes Crosswire behind an edge that strips `/wire`: dialled at its root, it
+is named by that URL in NIP-42 and in its blob descriptors (`blossom.publicURL`)."""
 import hashlib
 import http.client
 import json
@@ -41,6 +44,7 @@ from nostr_mailbox import (
     NostrRelayChannelBackend,
     RelayAdmin,
     RelayAdminError,
+    RelayClient,
     RelayRejected,
     Route,
     StaleRecord,
@@ -54,6 +58,7 @@ from nostr_mailbox import (
 NCLI = os.environ.get("NOSTR_MAILBOX_NCLI_BIN")
 PINNED = "0.8.0-rc.54"
 PUBLIC = "wss://relay.campaign.example"         # the relay's public name; never dialled
+WIRE = f"{PUBLIC}/wire"                         # the same, published under a path
 REPO = Path(__file__).resolve().parents[1]
 WAIT = 10.0
 
@@ -68,19 +73,20 @@ def _free_port() -> int:
 
 
 class Live:
-    """One real relay for the module, and everything a witness needs to reach it."""
+    """One real relay for the module, and everything a witness needs to reach it.
+    `public` is its NCLI_NIP11_URL; `edit` changes the shipped relay.yaml first."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, public: str = PUBLIC, edit=lambda text: text):
         version = subprocess.run([NCLI, "version"], capture_output=True, text=True, check=True)
         assert PINNED in version.stdout, f"not the pinned release: {version.stdout!r}"
         self.root, self.port, admin_port = root, _free_port(), _free_port()
         shipped = (REPO / "deploy/nostr-relay/relay.yaml").read_text()
         assert "port: 5500\n" in shipped
         self.config = root / "relay.yaml"       # the checked-in file, with isolated binds
-        self.config.write_text(shipped.replace(
+        self.config.write_text(edit(shipped.replace(
             "port: 5500\n", f"port: {self.port}\nlisten: 127.0.0.1:{self.port}\n"
-                            f"admin:\n  listen: 127.0.0.1:{admin_port}\n"))
-        self.env = {**os.environ, "NCLI_NIP11_URL": PUBLIC,
+                            f"admin:\n  listen: 127.0.0.1:{admin_port}\n")))
+        self.env = {**os.environ, "NCLI_NIP11_URL": public,
                     "NCLI_NIP11_PRIVKEY": hashlib.sha256(os.urandom(32)).hexdigest(),
                     "HOME": str(root / "home"),
                     "PATH": f"{Path(NCLI).resolve().parent}{os.pathsep}{os.environ['PATH']}"}
@@ -101,18 +107,19 @@ class Live:
                 assert time.monotonic() < deadline, "the relay never opened its port"
         self.url = f"ws://127.0.0.1:{self.port}"
         self.admin = RelayAdmin(["env", f"PATH={self.env['PATH']}", f"HOME={self.env['HOME']}",
-                                 f"NCLI_NIP11_URL={PUBLIC}",
+                                 f"NCLI_NIP11_URL={public}",
                                  f"NCLI_NIP11_PRIVKEY={self.env['NCLI_NIP11_PRIVKEY']}"],
                                 config=str(self.config), timeout_s=WAIT)
         self.ids = root / "ids"
         self.alice, self.bob, self.carol = (
             create_identity(name, base=self.ids) for name in ("alice", "bob", "carol"))
-        self.trust = Trust(relay=self.url, relay_auth_url=PUBLIC, campaign="live",
+        self.trust = Trust(relay=self.url, relay_auth_url=public, campaign="live",
                            operator_pubkeys=frozenset({self.alice.pubkey}))
         self.trust_file = root / "nostr.toml"
         self.trust_file.write_text(
-            f'schema = "cf.transport/1"\nrelay = "{self.url}"\nrelay_auth_url = "{PUBLIC}"\n'
+            f'schema = "cf.transport/1"\nrelay = "{self.url}"\nrelay_auth_url = "{public}"\n'
             f'campaign = "live"\noperator_pubkeys = ["{self.alice.npub}"]\n')
+        self.trust_file.chmod(0o600)            # `Trust.load` reads no looser declaration
         self.admin.add_member(self.alice.pubkey)
 
     def session(self, identity, **trust_changes) -> CampaignSession:
@@ -138,6 +145,33 @@ def live(tmp_path_factory):
     running = Live(tmp_path_factory.mktemp("ncli"))
     yield running
     running.stop()
+
+
+def _under_wire(text: str) -> str:
+    """The shipped relay.yaml as a relay published under /wire sets it: its blobs named
+    under that path (`publicURL`), and no homepage of its own at its root."""
+    assert '  publicURL: ""\n' in text and "\nhomepage:" not in text
+    return text.replace('  publicURL: ""\n', f"  publicURL: https://{WIRE[len('wss://'):]}\n"
+                        ) + "homepage: false\n"
+
+
+@pytest.fixture(scope="module")
+def wire(tmp_path_factory):
+    running = Live(tmp_path_factory.mktemp("ncli-wire"), public=WIRE, edit=_under_wire)
+    running.admin.add_member(running.bob.pubkey)
+    yield running
+    running.stop()
+
+
+def _get(port: int, path: str, authorization: str | None) -> tuple[int, bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=WAIT)
+    try:
+        conn.request("GET", path, headers={"Authorization": authorization}
+                     if authorization else {})
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
 
 
 def test_the_shipped_config_is_private_and_a_stranger_is_turned_away(live):
@@ -350,3 +384,51 @@ def test_revoking_a_member_closes_its_subscriptions_on_the_open_socket(live):
             carol.relay.query({**flt, "limit": 1})
     with pytest.raises(RelayAdminError, match="exited"):    # the admin CLI's own refusal
         live.admin.add_member("not-a-pubkey")
+
+
+# ====================================================== a relay published under /wire
+def test_a_relay_under_a_path_takes_its_canonical_url_alone_in_nip42(wire):
+    """ncli takes NCLI_NIP11_URL with a path and compares a proof's relay tag with it
+    literally: `…/wire/` and the bare host are refused. A Trust given `…/wire/` signs
+    `…/wire`, and a member posts and another reads through the production client and
+    the CLI, dialling the relay's root (the edge's side of `/wire`)."""
+    info = fetch_info(wire.url, timeout_s=WAIT)
+    assert info.advertises_private
+    signer = wire.alice.signer(timeout_s=WAIT)
+    for named in (WIRE + "/", PUBLIC):
+        with pytest.raises(RelayRejected, match="relay tag missing or incorrect"):
+            RelayClient(wire.url, signer, timeout_s=WAIT, auth_url=named).connect()
+    with wire.session(wire.alice, relay_auth_url=WIRE + "/") as a:
+        assert a.relay.auth_url == WIRE
+        posted = NostrRelayChannelBackend(a).post(BUS, Message(body="under /wire"), key="w1")
+    with wire.session(wire.bob) as b:
+        assert [m.id for m in NostrRelayChannelBackend(b).history(BUS)] == [posted.id]
+    checked = wire.cli("bob", "relay", "check")
+    assert checked.returncode == 0, checked.stderr
+    assert json.loads(checked.stdout)["relay_access"] is True
+
+
+def test_a_relay_under_a_path_names_its_blobs_under_it_and_serves_them_at_its_root(wire):
+    """With `publicURL: https://<host>/wire` a descriptor names the blob under /wire,
+    while the authorization still names the host alone. A seat dialling the relay
+    itself sends its blobs to the relay's root paths (`Trust.blossom_base`), where the
+    edge's stripped `/wire/<sha256>` and `/wire/media/<sha256>.<ext>` land; a member
+    reads them there and an anonymous read is refused."""
+    with wire.session(wire.alice) as a:
+        blobs = a.blobs()
+        assert (blobs.base, blobs.server) == (wire.url.replace("ws:", "http:"),
+                                              "relay.campaign.example")
+        data = os.urandom(4096)
+        digest = hashlib.sha256(data).hexdigest()
+        blob = blobs.upload(data, content_type="text/plain")
+        assert blob.url == f"{WIRE.replace('wss:', 'https:')}/media/{digest}.txt"
+        assert blobs.download(digest) == data
+        signed = blobs._authorization("get", digest)
+    with wire.session(wire.bob) as b:
+        assert b.blobs().download(digest) == data, "another member reads it"
+    published = urlsplit(blob.url).path
+    assert published.startswith("/wire/")
+    for path in (published.removeprefix("/wire"), f"/{digest}"):
+        assert _get(wire.port, path, signed) == (200, data), path
+        assert _get(wire.port, path, None)[0] == 401, "an anonymous read is refused"
+    assert _get(wire.port, published, signed)[0] == 404, "ncli itself serves no /wire path"

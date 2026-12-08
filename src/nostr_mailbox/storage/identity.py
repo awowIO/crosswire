@@ -41,6 +41,7 @@ from ..errors import NostrError
 from . import origin, vault
 from ._files import PRIVATE as _PRIVATE
 from ._files import make_private_dirs, require_private_dirs, write_private
+from .profile import ProfileError, canonical_relay_url
 
 SCHEMA = "cf.identity/1"
 SEAT_SCHEMA = "cf.seat/1"
@@ -199,8 +200,9 @@ class SignerServer:
 
     - `allow_kinds`: a kind outside it is refused, so a seat's signer cannot be made
       to sign an operator directive;
-    - `relay`: when set, a NIP-42 proof is signed for that relay URL only. This pin
-      covers NIP-42 and nothing else;
+    - `relay`: when set, a NIP-42 proof is signed for that relay URL only, compared in
+      its canonical form (`profile.canonical_relay_url`). This pin covers NIP-42 and
+      nothing else;
     - `blossom_server` and `blossom_verbs`: when set, a blob authorization is signed
       only for that server name and those verbs, so the key cannot be used to fetch
       or delete blobs anywhere else.
@@ -215,7 +217,8 @@ class SignerServer:
                  blossom_verbs: frozenset[str] = frozenset(),
                  read_timeout_s: float = DEFAULT_WAIT_S):
         self.path, self.signer = Path(path), signer
-        self.allow_kinds, self.relay = frozenset(allow_kinds), relay
+        self.allow_kinds = frozenset(allow_kinds)
+        self.relay = None if relay is None else canonical_relay_url(relay, "the signer's relay pin")
         self.blossom_server, self.blossom_verbs = blossom_server, frozenset(blossom_verbs)
         self.read_timeout_s = read_timeout_s
         self._listener: Listener | None = None
@@ -226,6 +229,18 @@ class SignerServer:
     @staticmethod
     def _values(tags: list, name: str) -> list:
         return [t[1] for t in tags if isinstance(t, list) and len(t) > 1 and t[0] == name]
+
+    def _pinned(self, tags: list) -> bool:
+        """Whether a NIP-42 proof's one `relay` tag names the pinned relay, in any
+        spelling of it. The proof is signed as it was asked for: the relay compares it
+        literally, and refuses one that is not its own exact name."""
+        named = self._values(tags, "relay")
+        if len(named) != 1:
+            return False
+        try:
+            return canonical_relay_url(named[0], "the proof's relay tag") == self.relay
+        except ProfileError:
+            return False
 
     def _answer(self, line: str) -> dict:
         try:
@@ -249,8 +264,7 @@ class SignerServer:
                              f"{sorted(self.allow_kinds)}"}
         if not isinstance(tags, list):
             return {"error": "event tags must be an array"}
-        if (kind == AUTH_KIND and self.relay is not None
-                and self._values(tags, "relay") != [self.relay]):
+        if kind == AUTH_KIND and self.relay is not None and not self._pinned(tags):
             return {"error": f"this signer authenticates to {self.relay} only"}
         if kind == BLOSSOM_AUTH_KIND and self.blossom_server is not None:
             if self._values(tags, "server") != [self.blossom_server]:

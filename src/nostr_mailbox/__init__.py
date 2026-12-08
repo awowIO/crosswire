@@ -65,8 +65,8 @@ _EXPORTS = {
     "storage.profile": (
         "MAX_EVENT_BYTES", "Checkpoint", "Claim", "Condition", "Decision", "Directive",
         "DirectiveLedger", "DirectiveRejected", "EpochKeys", "EventTooLarge", "Handoff",
-        "Heartbeat", "Kind", "ProfileError", "Route", "Trust", "resolve_directives",
-        "verify_directive"),
+        "Heartbeat", "Kind", "ProfileError", "Route", "Trust", "canonical_relay_url",
+        "resolve_directives", "verify_directive"),
     "testing.loopback": ("LoopbackBlossom", "LoopbackRelay"),
 }
 _HOME = {name: module for module, names in _EXPORTS.items() for name in names}

@@ -74,6 +74,7 @@ from nostr_mailbox.profile import (
     EpochKeys,
     Kind,
     ProfileError,
+    canonical_relay_url,
     decrypt_record,
     encode,
 )
@@ -1340,6 +1341,34 @@ MINT_IN_TAB = """async (NM, c) => {
 
 READ_INPUT = """(NM, input) => input.map((typed) => {
   try { return NM.readInviteInput(typed); } catch (e) { return { error: e.message }; } })"""
+
+
+CANONICAL_IN_PAGE = """(NM, input) => input.map((relay) => {
+  try { const t = NM.makeTrust({ schema: 'cf.transport/1', relay, campaign: 'camp',
+                                 operator_pubkeys: ['a'.repeat(64)] });
+        return [t.relay, NM.joinUrl(t, 'nm1_x'), t.blossom_base, t.blossom_server]; }
+  catch (e) { return null; } })"""
+
+
+@needs_node
+def test_the_page_writes_a_relay_url_as_the_library_does(tmp_path):
+    """The page's Trust is the library's: the same canonical relay URL, the same join
+    link (path kept), the same blob base and server, and the same refusals, so a
+    console that mints, compares or signs a relay URL says the string the CLI does."""
+    given = ["wss://relay.campaign.example/", "WSS://Relay.Campaign.Example:443/wire/",
+             "ws://127.0.0.1:5500/", "ws://relay.internal:443/a/b~c", "ws://[::1]:5500",
+             "wss://h:", "wss://h/wire//", "wss://h/a/../b", "wss://h/%7Ewire", "wss://h?x",
+             "wss://u@h", "wss://h:0", "wss://h:65536", "wss://h.\u00e9", "https://h"]
+
+    def library(relay: str):
+        try:
+            trust = Trust(relay=relay, campaign="camp", operator_pubkeys=frozenset({"a" * 64}))
+        except ProfileError:
+            return None
+        assert trust.relay == canonical_relay_url(relay)
+        return [trust.relay, cli._join_url(trust, "nm1_x"), trust.blossom_base,
+                trust.blossom_server]
+    assert _page_engine(tmp_path, CANONICAL_IN_PAGE, given) == [library(r) for r in given]
 
 
 @needs_node

@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -1451,9 +1452,25 @@ def test_a_campaign_may_keep_its_blobs_on_an_origin_of_their_own(relay, clock):
         digest = blobs.upload(b"kept apart").sha256
         assert blobs.download(digest) == b"kept apart" and list(apart.blobs) == [digest]
         assert relay.blossom.blobs == {}
-    for bad in ("https://blobs.campaign.example/prefix", "https://blobs.campaign.example/?a=1",
-                "https://user:pw@blobs.campaign.example", "https://blobs.campaign.example:port"):
-        with pytest.raises(BlossomError, match="origin|usable URL"):
+    # a blob server mounted under a path: requests go to <base>/upload and <base>/<sha256>,
+    # the server signed for is still its host
+    with LoopbackBlossom(lambda pubkey: pubkey in relay.members, clock=clock,
+                         path="/files") as mounted:
+        trust = Trust(relay=relay.url, campaign="camp", blossom=mounted.url + "/",
+                      operator_pubkeys=frozenset({OPERATOR.pubkey}))
+        assert trust.blossom == trust.blossom_base == mounted.url, "made canonical"
+        blobs = CampaignSession(trust, SEAT, timeout_s=WAIT, clock=clock).blobs()
+        assert (blobs.base, blobs.server) == (mounted.url, urlsplit(mounted.url).netloc)
+        blob = blobs.upload(b"kept under a path")
+        assert blob.url == f"{mounted.url}/media/{blob.sha256}.bin"
+        assert blobs.download(blob.sha256) == b"kept under a path"
+        root = BlossomClient(blobs.origin, SEAT, server=blobs.server, timeout_s=WAIT, clock=clock)
+        with pytest.raises(BlossomError, match="404"):
+            root.download(blob.sha256)
+    for bad in ("https://blobs.campaign.example/?a=1", "https://user:pw@blobs.campaign.example",
+                "https://blobs.campaign.example:port", "https://blobs.campaign.example/a/../b",
+                "https://blobs.campaign.example/%7Efiles", "https://blobs.campaign.example//x"):
+        with pytest.raises(BlossomError, match="query|credentials|usable URL|segment"):
             BlossomClient(bad, SEAT)
 
 
@@ -1797,7 +1814,9 @@ def test_trust_is_declared_never_defaulted(tmp_path):
                      ({**base, "relay": "wss://r.example/?tenant=1"}, "query"),
                      ({**base, "relay": "wss://r.example:port"}, "usable URL"),
                      ({**base, "relay": 5500}, "must be a string"),
-                     ({**base, "blossom": "https://b.example/files"}, "no path"),
+                     ({**base, "blossom": "https://b.example/files/../x"}, "segment"),
+                     ({**base, "relay": "wss://r.example/wire//"}, "segment"),
+                     ({**base, "relay_auth_url": "wss://r.example/%7Ewire"}, "segment"),
                      ({**base, "campaign": "Camp One"}, "must match"),
                      ({**base, "group": "has space"}, "group"),
                      ({**base, "group": 7}, "group"),

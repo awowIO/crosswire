@@ -28,10 +28,13 @@ invite's deadline), and confirms that one with an ordinary owner-signed grant ca
 however it is dated. A claim dated before its invite is refused outright, and so is
 every unconfirmed claim of an invite the owner revoked, however it is dated.
 
-Grants are bound to the relay they were issued on (`relay`); a grant or invite bound
-elsewhere is ignored. A revoke counts wherever it was issued: ignoring one is the
-unsafe direction. Deadlines use their own tags, not NIP-40 `expiration`, so a relay
-that deletes expired events cannot erase the history a claim is checked against."""
+Grants are bound to the relay they were issued on (`relay`, the relay's NIP-42 URL,
+compared in its canonical form: `profile.canonical_relay_url`); a grant or invite bound
+elsewhere is ignored. A relay that moves to a new URL leaves every grant bound to the
+old one: its owner publishes the same terms again on the new one (`crosswire relay
+move`). A revoke counts wherever it was issued: ignoring one is the unsafe direction.
+Deadlines use their own tags, not NIP-40 `expiration`, so a relay that deletes expired
+events cannot erase the history a claim is checked against."""
 from __future__ import annotations
 
 import base64
@@ -44,7 +47,7 @@ from dataclasses import dataclass, field
 
 from ..crypto import bech32, secp256k1
 from ..crypto.event import HEX64, Event, InvalidEvent, verify_event
-from ..storage.profile import ProfileError
+from ..storage.profile import ProfileError, canonical_relay_url
 
 GRANT, REVOKE, INVITE, CLAIM = 4420, 4421, 4422, 4423
 ACL_KINDS = (GRANT, REVOKE, INVITE, CLAIM)
@@ -191,6 +194,19 @@ def check_claim(invite: Event, claim: Event) -> None:
         raise AclError("the invite had expired when it was claimed")
 
 
+def bound_to(event: Event) -> str | None:
+    """The canonical relay URL a grant or invite is bound to (its one `relay` tag), or
+    None when it names none, several, or something that is no relay URL. Such an event
+    is bound nowhere: `derive` lists it in `rejected`, with the tag it carried."""
+    named = event.values("relay")
+    if len(named) != 1:
+        return None
+    try:
+        return canonical_relay_url(named[0], "the relay tag")
+    except ProfileError:
+        return None
+
+
 def derive(owner: str, events: Iterable[Event], *, relay: str, at: int) -> AclState:
     """Fold owner-signed grants, revokes and invites into the grants in force at `at`.
     Per grantee the newest artifact wins and a revoke beats a grant with the same
@@ -198,6 +214,7 @@ def derive(owner: str, events: Iterable[Event], *, relay: str, at: int) -> AclSt
     until the owner confirms it; one confirmed spends its invite, and one of a revoked
     invite is never valid: a claimant dates its own claim."""
     state = AclState(owner=owner)
+    relay = canonical_relay_url(relay, "the mailbox's relay")
     # Oldest first, so the first confirmation of an invite is the one that stands.
     mine = sorted((e for e in events if e.values("mbx") == [owner] and e.kind in ACL_KINDS),
                   key=lambda e: (e.created_at, e.id))
@@ -205,7 +222,9 @@ def derive(owner: str, events: Iterable[Event], *, relay: str, at: int) -> AclSt
     timeline: dict[str, list[tuple[int, int, str, Grant | None]]] = {}
 
     def bound(event: Event) -> bool:
-        if event.values("relay") == [relay]:
+        """Whether `event` names this relay, compared canonically: a grant written
+        `wss://h/` or `wss://h:443` is bound to `wss://h`."""
+        if bound_to(event) == relay:
             return True
         state.rejected.append((event.id, f"bound to relay {event.values('relay')}, not "
                                          f"{relay!r}"))

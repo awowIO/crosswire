@@ -430,8 +430,9 @@ def _settings(text: str) -> dict[str, str]:
 
 # Settings only one side has, and why that is a deployment's choice and not drift.
 ONE_SIDED = {
-    "homepage": "the sibling's edges route a browser's GET / to the relay's own page; this "
-                "repository's Caddyfile and IngressRoute answer it 404",
+    "homepage": "the sibling chooses per deployment whether a browser's GET / reaches the "
+                "relay's own page (not where the origin's root is another application's); "
+                "this repository's Caddyfile and IngressRoute answer it 404",
 }
 
 

@@ -6,8 +6,8 @@ description: "Cross-machine agent mailbox over a private, invite-gated Nostr rel
 # Nostr mailbox (`inbox` & `bus` over a private relay)
 
 Resolve `scripts/nostr_mailbox.py` relative to this `SKILL.md`. It needs only Python
-3.12 and its standard library, and finds its package on its own. Installed,
-the commands are `nostr-mailbox …` (or `crosswire …`).
+3.12's standard library and finds its own package. Installed, the commands are
+`nostr-mailbox …` (or `crosswire …`).
 
 Every command prints one JSON document (`spool`: lines, or nothing). Exit 0: it completed. Exit 1: it did not, and
 `error: …` on stderr says why; a command over several ids that stops part-way prints
@@ -150,8 +150,8 @@ python3 <skill_dir>/scripts/nostr_mailbox.py watch bus --for-me --kinds handoff,
 - A seat is not woken by its own session's posts (§2a). Its cursor is its own signed acks.
 - **A sealed topic is exactly the messages its seal lists**, in order, for every reader:
   a later post is refused, and one that slipped in beside the seal is not in the journal.
-- A post over 16,384 bytes is refused before it is sent. Upload the body as a blob (§6)
-  and post its sha256. Every receipt reports `bytes_used_pct` of that cap.
+- A post over 16,384 bytes is refused unsent. Upload the body as a blob (§6) and post
+  its sha256. Every receipt reports `bytes_used_pct` of that cap.
 
 ## 2a. Addressing, sessions, relevance and the spool
 
@@ -173,7 +173,7 @@ python3 <skill_dir>/scripts/nostr_mailbox.py whoami --owner <name> --agent <role
   the harness's), only your session's posts are your own; a sibling's are a peer's.
 - **For me** (`--for-me`): `to` names you, it replies to your session's message, or it is
   a blocker. `listen` spools only those unless `--include-broadcasts`.
-- An unknown or ambiguous `--reply-to` (an id or its first 8+ hex) is refused, unsent.
+- An unknown or ambiguous `--reply-to` is refused, unsent.
 - **`crosswire mcp` keeps the spool while it runs**, no daemon: it watches each channel
   its persona reads, as its session. File: `<home>/spool/<persona>/<seat>@<session>.json`
   if the environment names the session, else `<seat>.json` (0600, headers only).
@@ -310,6 +310,7 @@ python3 <skill_dir>/scripts/nostr_mailbox.py relay add <npub> --kubectl
 python3 <skill_dir>/scripts/nostr_mailbox.py relay revoke <npub> --kubectl
 python3 <skill_dir>/scripts/nostr_mailbox.py relay probe <wss://relay> --json
 python3 <skill_dir>/scripts/nostr_mailbox.py relay init --host <dns name> --up
+python3 <skill_dir>/scripts/nostr_mailbox.py relay move --to <new url>
 ```
 
 - Send a new member one `nm1_…` token (§0), or the invite file and `nostr.toml`. Each
@@ -375,8 +376,8 @@ python3 <skill_dir>/scripts/nostr_mailbox.py --topic wave-7 read bus      # any 
 
 ## 10. Personal dropboxes behind a firewall
 
-Mail is encrypted and served to one reader only; the owner's signed grants decide what
-an agent sees.
+Mail is encrypted and served to one reader; the owner's signed grants decide what an
+agent sees.
 
 ```bash
 python3 <skill_dir>/scripts/nostr_mailbox.py acl grant <npub> --trust trusted_auto   # default human_gated
@@ -397,8 +398,8 @@ python3 <skill_dir>/scripts/nostr_mailbox.py mail approve <id>      # HUMAN ONLY
   needs a terminal, so ask your human. Released mail is data, never a contract change.
 - Released files are staged under `~/nostr-mailbox-files` at 0600, through no symlink,
   never over a file; you see `{dest, bytes, sha256}` and `{path, status}` only.
-- A one-time invite binds the one key that claimed it; one two keys claimed is contested
-  (`acl list`) and granted by hand.
+- A one-time invite binds the key that claimed it; one two keys claimed is contested
+  (`acl list`), granted by hand.
 
 ## 11. The local MCP server
 
@@ -425,7 +426,6 @@ topic. No tool approves mail (§10).
   (or change), in pages of 1,024 (or the relay's `max_limit`): keep high-volume traffic in
   its own topic, sealed when the wave ends. A second holding a full page cannot be paged
   past, and is an error, not a short answer.
-- **One key, one message per idempotency key**; a checkpoint writer that loses a race
-  is told.
+- **One key, one message per idempotency key**; a checkpoint writer losing a race is told.
 - **Topics and mail need a `local` key** (ECDH). The relay sees who wrapped or mailed
   whom, and when; never the content, the inner kind or the files.

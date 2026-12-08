@@ -52,7 +52,7 @@ from ..crypto.event import HEX64, Event, dumps, now
 from ..storage import vault
 from ..storage._files import PRIVATE, make_private_dirs, require_private_dirs
 from ..storage.identity import IdentityError, Signer, load_identity
-from ..storage.profile import EpochKeys, Kind, ProfileError, Trust
+from ..storage.profile import EpochKeys, Kind, ProfileError, Trust, canonical_relay_url
 from . import giftwrap
 from .groups import Topic
 from .relay import RelayClient
@@ -207,10 +207,18 @@ class KeyRing:
             raise KeyRingError(f"{path} is the keyring of another key "
                                f"({str(body['owner'])[:12]}…), not persona {persona!r}'s "
                                f"({owner[:12]}…); nothing of it was read")
-        if body.get("relay", relay) != relay:
+        # The relay is compared canonically: a ring written `wss://h/` is the ring of
+        # `wss://h`, and the next save writes it so.
+        held_on = body.get("relay", relay)
+        try:
+            held_on = canonical_relay_url(held_on, f"{path}: relay")
+        except ProfileError as exc:
+            raise KeyRingError(f"{exc}; nothing of it was read") from exc
+        if held_on != relay:
             raise KeyRingError(f"{path} holds the keys of topic {name!r} on "
                                f"{body['relay']}, not on {relay}; nothing of it was read. If "
-                               "the campaign moved relays, correct `relay` in that file")
+                               "the relay moved to a new URL, `crosswire relay move --from "
+                               f"{held_on} --to {relay}` moves this home onto it")
         ring = cls(path=path, name=name, campaign=campaign, owner=owner, relay=relay,
                    epochs=_epochs(body["epochs"], str(path)) if body.get("epochs") else {},
                    authorities=set(body.get("authorities", [])),
