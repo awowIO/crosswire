@@ -15,7 +15,12 @@ Where the protocol leaves room, it behaves the way the pinned relay
 - a blob authorization is unpadded base64url, must carry a `server` tag naming this
   host, may be dated at most 60 s ahead, and an upload must name its hash;
 - blobs answer at `/<sha256>[.ext]` and `/media/<sha256>[.ext]`, uploads at `/upload`
-  and `/media/upload`, and a descriptor's URL is the `/media/…` one.
+  and `/media/upload`, and a descriptor's URL is the `/media/…` one, under the scheme
+  and host of the relay's name (its path dropped, as ncli drops NCLI_NIP11_URL's), or
+  under `blossom_public_url` when given (ncli's `blossom.publicURL`);
+- a NIP-42 proof's `relay` tag must be the relay's name character for character
+  (nmilat `nip42/auth.go`): `wss://h/wire/` is refused by a relay named `wss://h/wire`,
+  and a name may carry a path. The WebSocket and NIP-11 answer at `/` whatever the name.
 
 It also runs the switches of the relay.yaml (this repository's own
 `deploy/nostr-relay/relay.yaml` sets `recipientOnlyKinds` and `memberClaims`, as
@@ -252,7 +257,9 @@ class LoopbackRelay:
     as its NIP-11 `max_limit`. `max_message_length` is the largest client message it
     reads (advertised, and enforced: a longer one ends the connection, as on a real
     relay). `public_url` is the name the relay knows itself by when it sits behind
-    another address. `membership_required=False` makes it an open relay that says so in
+    another address (NCLI_NIP11_URL), path and all, and may be changed while it runs:
+    a relay renamed. `blossom_public_url` is ncli's `blossom.publicURL`, the base of a
+    descriptor's URL. `membership_required=False` makes it an open relay that says so in
     its NIP-11 document; `auth_required=False` makes it one that sends no NIP-42
     challenge on connect and serves reads to a socket that never authenticated (writes
     still need an authenticated key). `drop_next_ok` makes it store the next event and
@@ -264,9 +271,11 @@ class LoopbackRelay:
                  public_url: str | None = None, membership_required: bool = True,
                  member_claims: bool = False, auth_required: bool = True,
                  max_message_length: int = MAX_MESSAGE_LENGTH,
-                 supported_nips: tuple[int, ...] = SUPPORTED_NIPS):
+                 supported_nips: tuple[int, ...] = SUPPORTED_NIPS,
+                 blossom_public_url: str | None = None):
         self.clock, self.page_cap = clock, page_cap
         self.public_url, self.membership_required = public_url, membership_required
+        self.blossom_public_url = blossom_public_url
         self.member_claims, self.auth_required = member_claims, auth_required
         self.max_message_length, self.supported_nips = max_message_length, supported_nips
         self.recipient_only_kinds = frozenset(RECIPIENT_ONLY_KINDS)
@@ -331,6 +340,8 @@ class LoopbackRelay:
         return urlsplit(self.name).netloc
 
     def _blob_origin(self) -> str:
+        if self.blossom_public_url:
+            return self.blossom_public_url
         parts = urlsplit(self.name)
         return f"{'https' if parts.scheme == 'wss' else 'http'}://{parts.netloc}"
 
@@ -684,12 +695,14 @@ class LoopbackRelay:
 
 class LoopbackBlossom:
     """A blob server on an origin of its own, for a campaign that keeps blobs apart
-    from its relay. Same rules as the relay's Blossom."""
+    from its relay. Same rules as the relay's Blossom. With `path` (`/files`) it answers
+    under that path only, as a server mounted there does, and `url` carries it."""
 
-    def __init__(self, is_member, *, clock: Clock = time.time):
+    def __init__(self, is_member, *, clock: Clock = time.time, path: str = ""):
         self._store = _Blobs(is_member, clock, lambda: urlsplit(self.url).netloc,
                              lambda: self.url)
         self._listener: Listener | None = None
+        self.path = path
         self.url = ""
 
     @property
@@ -699,7 +712,10 @@ class LoopbackBlossom:
     def _connection(self, sock) -> None:
         try:
             request = ws.accept(sock, max_message_bytes=MAX_MESSAGE_BYTES)
-            if request.ws is not None or not self._store.handle(sock, request):
+            under = request.path.startswith(self.path + "/")
+            if under:
+                request.path = request.path[len(self.path):]
+            if request.ws is not None or not under or not self._store.handle(sock, request):
                 _respond(sock, 404, reason="not served here")
         except ws.WebSocketError:           # a client that hung up mid-request
             pass
@@ -709,7 +725,7 @@ class LoopbackBlossom:
 
     def start(self) -> LoopbackBlossom:
         sock = socket.create_server(("127.0.0.1", 0))
-        self.url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        self.url = f"http://127.0.0.1:{sock.getsockname()[1]}{self.path}"
         self._listener = Listener(sock, self._connection, "cf-loopback-blossom").start()
         return self
 

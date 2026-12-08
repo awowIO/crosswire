@@ -42,6 +42,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import sys
 import threading
@@ -56,7 +57,7 @@ from ..crypto import bech32, secp256k1
 from ..crypto.event import HEX64, now, unsigned, verify_event
 from ..errors import NostrError
 from ..output import OPERATOR, PEER, display, safe_text
-from ..protocol import acl, bridge, pairwise, transport
+from ..protocol import acl, bridge, pairwise, transport, ws
 from ..protocol import keyring as keyrings
 from ..protocol.backend import (
     BUS,
@@ -90,7 +91,7 @@ from ..protocol.relay import (
     ttl_seconds,
 )
 from ..storage import origin, spool, vault
-from ..storage._files import write_private
+from ..storage._files import require_private_dirs, write_private
 from ..storage.identity import (
     AUTH_KIND,
     BLOSSOM_AUTH_KIND,
@@ -121,6 +122,8 @@ from ..storage.profile import (
     ProfileError,
     Route,
     Trust,
+    canonical_relay_url,
+    http_base,
 )
 from . import selfhost
 
@@ -398,15 +401,19 @@ def _org_entry(args, trust: Trust) -> tuple[Path, dict]:
 
 
 def _org_entry_for(args, campaign: str, relay: str) -> tuple[Path, dict]:
+    """The entry for `campaign`, refused when it names another relay. Both relays are
+    compared canonically: an entry written `wss://h/` is the entry of `wss://h`."""
     path = _org_path(args, campaign)
     entry = read_org(path) if path.is_file() else {}
-    if entry and entry["relay"] != relay:
+    relay = canonical_relay_url(relay)
+    if entry and canonical_relay_url(entry["relay"], f"{path}: relay") != relay:
         raise ProfileError(
             f"this machine already holds campaign {campaign!r} on {entry['relay']} "
             f"({path}); one of that name on {relay} is another org, and the two "
             "would share one registry entry and one set of topic files. Nothing was "
-            "written. If the campaign moved relays, remove that file and run this again; "
-            "otherwise name another campaign with --campaign")
+            "written. If the relay moved to a new URL, `crosswire relay move --from "
+            f"{entry['relay']} --to {relay}` moves this home onto it; otherwise name "
+            "another campaign with --campaign")
     return path, entry
 
 
@@ -444,16 +451,17 @@ def _beside_default(args, path: Path) -> dict:
 
 
 def _join_url(trust: Trust, token: str) -> str:
-    """The one-click link for a token: the relay's public origin (wss→https, ws→http)
-    and /join/, with the token in the fragment, which a browser never sends."""
-    parts = urlsplit(trust.relay_auth_url or trust.relay)
-    return f"{'https' if parts.scheme == 'wss' else 'http'}://{parts.netloc}/join/#{token}"
+    """The one-click link for a token: the relay's public URL (wss→https, ws→http), its
+    path kept, then /join/, with the token in the fragment, which a browser never sends:
+    `wss://h` gives `https://h/join/#nm1_…`, `wss://h/wire` `https://h/wire/join/#nm1_…`."""
+    return f"{http_base(trust.relay_auth_url or trust.relay)}/join/#{token}"
 
 
 def _token_from_link(link: str) -> str:
-    """The nm1_ token a join link carries: its fragment (…/join/#nm1_…, or the web
-    console's #join=nm1_…&topic=…), or a segment of its path. The token, not the link's
-    host, names the relay joined. (A token is unpadded base64url: it holds no `=`.)"""
+    """The nm1_ token a join link carries: its fragment (…/join/#nm1_…, under any path
+    such as …/wire/join/#nm1_…, or the web console's #join=nm1_…&topic=…), or a segment
+    of its path. The token, not the link's host or path, names the relay joined. (A
+    token is unpadded base64url: it holds no `=`.)"""
     parts = urlsplit(link)
     for piece in (*parts.fragment.split("&"), *reversed(parts.path.split("/"))):
         value = unquote(piece).rpartition("=")[2]
@@ -1355,6 +1363,239 @@ def cmd_relay_revoke(args) -> dict:
             "effect": "the relay closes this key's open subscriptions and refuses what it "
                       "asks next. Its sockets may stay connected and carry nothing; no "
                       "restart is needed, and nobody else is disconnected"}
+
+
+# ------------------------------------------------------------------- relay move
+# One `key = "value"` line of a declaration, as `_write_trust_file` writes it (or as a
+# person might, with single quotes, spaces or a trailing comment).
+_TOML_STRING_LINE = r'^{key}[ \t]*=[ \t]*(?P<value>"(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\')[ \t]*(?:#.*)?$'
+
+
+def _rewritten(path: Path, text: str, raw: dict, changes: dict[str, str]) -> str:
+    """`text` with each key of `changes` set to its new value on the one line that holds
+    it, every other byte as it was (a sealed campaign_key stays sealed). Refused unless
+    the result declares exactly `raw` but for `changes`."""
+    for key, value in changes.items():
+        found = list(re.finditer(_TOML_STRING_LINE.format(key=re.escape(key)), text, re.M))
+        if len(found) != 1:
+            raise ProfileError(f"{path}: {key} is not on one line `{key} = \"…\"` of its own, "
+                               "which is what this command rewrites; nothing was written")
+        text = text[:found[0].start("value")] + json.dumps(value) + text[found[0].end("value"):]
+    if tomllib.loads(text) != {**raw, **changes}:
+        raise ProfileError(f"{path}: rewriting {', '.join(sorted(changes))} line by line would "
+                           "change more than that; nothing was written")
+    return text
+
+
+def _home_declarations(args, base: Path, entries: list[tuple[Path, dict]]) -> list[Path]:
+    """Every declaration this home keeps: the default nostr.toml, every other org's
+    (`orgs/<campaign>/nostr.toml`), every topic's, the one --trust names, and the one
+    each org registry entry records."""
+    found = [base / "nostr.toml", *sorted((base / ORGS).glob("*/nostr.toml")),
+             *sorted((base / TOPICS).glob("*.toml"))]
+    found += [Path(args.trust)] if args.trust else []
+    found += [Path(entry["trust_file"]) for _, entry in entries if entry.get("trust_file")]
+    unique: dict[Path, Path] = {}
+    for path in found:
+        if path.is_file():
+            unique.setdefault(path.resolve(), path)
+    return list(unique.values())
+
+
+def _plan_declaration(path: Path, old: str, new: str) -> tuple[dict, str | None, Trust]:
+    """What moving `path` from `old` to `new` changes in it, its new text (None: it names
+    another relay and stays as it is), and the declaration as it reads after the move."""
+    trust = Trust.load(path)                # every check a command makes before it dials
+    try:
+        text = path.read_text(encoding="utf-8")
+        raw = tomllib.loads(text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ProfileError(f"cannot read {path} again to rewrite it: {exc}") from exc
+    named = trust.relay_auth_url or trust.relay
+    changes = {}
+    if "relay_auth_url" in raw and named == old:
+        changes["relay_auth_url"] = new
+    if trust.relay == old and named == old:
+        changes["relay"] = new          # a different dial address (a port-forward) stays
+    said = {"path": str(path), "campaign": trust.campaign, "topic": trust.keyring,
+            "set": {key: [raw[key], value] for key, value in changes.items()}}
+    if not changes:
+        return {**said, "relay": named}, None, trust
+    return said, _rewritten(path, text, raw, changes), replace(trust, **changes)
+
+
+def _plan_keyrings(base: Path, old: str, new: str) -> tuple[list[dict], list[tuple[Path, str]]]:
+    """Every keyring file of this home bound to `old`, and its text bound to `new`."""
+    folder = base / "keyrings"
+    said, writes = [], []
+    for path in sorted([*folder.glob("*.json"), *folder.glob("*/*.json")]):
+        require_private_dirs(folder, path.parent)
+        try:
+            body = json.loads(vault.read_text(path, base, "keyring"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProfileError(f"cannot read the keyring {path}: {exc}; nothing was "
+                               "written") from exc
+        if not isinstance(body, dict) or body.get("schema") != keyrings.FILE_SCHEMA:
+            raise ProfileError(f"{path} is not a {keyrings.FILE_SCHEMA} keyring file; nothing "
+                               "was written")
+        if "relay" not in body:             # written before rings named their relay: the
+            continue                        # next save binds it to the declaration's
+        if canonical_relay_url(body["relay"], f"{path}: relay") != old:
+            continue
+        said.append({"path": str(path), "topic": body.get("name"),
+                     "persona": path.parent.name if path.parent != folder else None,
+                     "set": {"relay": [body["relay"], new]}})
+        writes.append((path, json.dumps({**body, "relay": new}, indent=2) + "\n"))
+        registry = body.get("registry")
+        if isinstance(registry, dict) and isinstance(registry.get("invites"), dict):
+            said[-1]["unredeemed_topic_invites"] = [
+                {"for": invite.get("for"), "role": invite.get("role", "read-write"),
+                 "created_at": invite.get("created_at")}
+                for invite in registry["invites"].values()
+                if isinstance(invite, dict) and not invite.get("redeemed_by")]
+    return said, writes
+
+
+def _regrant_plan(box: Dropbox, old: str, at: int) -> dict:
+    """The grants this mailbox's owner holds in force on `old` and not on the box's own
+    relay, and the invites it handed out on `old` that nobody's claim was confirmed
+    for: an invite's code is single-use and bound to `old`, so it is minted again, never
+    carried over."""
+    events = box.acl_events(box.me)
+    on_old = acl.derive(box.me, events, relay=old, at=at)
+    on_new = acl.derive(box.me, events, relay=box.relay_name, at=at)
+    revoked = {i for e in events if e.kind == acl.REVOKE and e.pubkey == box.me
+               for i in e.values("e")}
+    invites = []
+    for invite_id, invite in sorted(on_old.invites.items()):
+        until = acl._deadline(invite, "claim_until", "expiration")
+        if (invite_id in on_old.claimed_invites or invite_id in revoked
+                or (until is not None and at > until)):
+            continue
+        pending = on_old.pending_claims.get(invite_id)
+        invites.append({"invite_id": invite_id, "label": (invite.values("label") or [None])[0],
+                        "claim_until": until,
+                        "pending_claim_by": bech32.npub(pending.pubkey) if pending else None})
+    return {"grants": [grant for peer, grant in sorted(on_old.grants.items())
+                       if peer not in on_new.grants],
+            "already_on_new": [bech32.npub(peer) for peer in sorted(on_old.grants)
+                               if peer in on_new.grants],
+            "invites_to_remint": invites}
+
+
+def cmd_relay_move(args) -> dict:
+    """Move this home onto the relay's new public URL (its NIP-42 URL, NCLI_NIP11_URL),
+    idempotently. Rewritten, each file atomically and only where it names the old URL:
+    `relay_auth_url` (and `relay` when that is the old URL too, not another dial address)
+    in every declaration, `relay` in the org registry, and `relay` in every keyring file.
+    Then, for each persona the moved campaigns list, every mailbox grant it holds in
+    force on the old URL and not on the new one is published again on the new one, same
+    terms, same key; invites it handed out on the old URL are listed to be minted again.
+
+    The relay must already answer to the new URL: the grants are read and written over
+    it. Everything is read and checked before anything is written or published, and a
+    file that cannot be read or rewritten line by line stops the move with nothing
+    written. Run again with --from to finish a move a failure interrupted."""
+    to = canonical_relay_url(args.to, "--to")
+    if to != args.to:
+        raise ProfileError(f"--to {args.to!r} is not written in its canonical form {to!r}; the "
+                           "relay compares NIP-42 proofs with its NCLI_NIP11_URL literally, so "
+                           "both name that one form. Nothing was written")
+    base = home(args.home)
+    old = canonical_relay_url(args.from_url or _endpoint(_trust(args))[1], "--from")
+    if old == to:
+        raise ProfileError(f"this home already names {to}: there is nothing to move. To finish "
+                           "a move that stopped part-way, name the old URL with --from. Nothing "
+                           "was written")
+    entries = [(path, read_org(path)) for path in sorted((base / ORGS).glob("*.toml"))]
+    declarations, untouched, rewrites, on_new = [], [], [], []
+    for path in _home_declarations(args, base, entries):
+        said, text, after = _plan_declaration(path, old, to)
+        if text is None:
+            untouched.append(said)
+        else:
+            declarations.append(said)
+            rewrites.append((path, text))
+        if (after.relay_auth_url or after.relay) == to:
+            on_new.append(after)            # moved now, or by a run that stopped part-way
+    orgs, org_writes = [], []
+    for path, entry in entries:
+        if canonical_relay_url(entry["relay"], f"{path}: relay") == old:
+            orgs.append({"path": str(path), "campaign": entry["campaign"],
+                         "set": {"relay": [entry["relay"], to]}})
+            org_writes.append((path, {**entry, "relay": to, "updated_at": int(time.time())}))
+    rings, ring_writes = _plan_keyrings(base, old, to)
+    regrant = [_regrant(args, base, name, via, old, to)
+               for name, via in _regranting(args, base, entries, on_new)]
+    out = {"from": old, "to": to, "home": str(base), "dry_run": args.dry_run,
+           "declarations": declarations, "org_entries": orgs, "keyrings": rings,
+           "untouched": untouched, "regrant": regrant}
+    if args.dry_run:
+        return out
+    for path, text in rewrites:
+        write_private(path, text)
+    for path, entry in org_writes:
+        _write_org(path, entry)
+    for path, text in ring_writes:
+        vault.write_text(path, base, "keyring", text)
+    out["written"] = [str(path) for path, _ in (*rewrites, *org_writes, *ring_writes)]
+    if any(r["invites_to_remint"] for r in regrant) or any(
+            r.get("unredeemed_topic_invites") for r in rings):
+        out["next"] = ("mint a fresh invite for each one in invites_to_remint and "
+                       "unredeemed_topic_invites: each was bound to the old URL")
+    return out
+
+
+def _regranting(args, base: Path, entries: list[tuple[Path, dict]],
+                moved: list[Trust]) -> list[tuple[str, Trust]]:
+    """Who re-grants, over which declaration on the new URL (`moved`): each persona the
+    registry entries of those campaigns list, and the persona this command runs as,
+    when this home holds its key. The ACL is one per key and relay, whatever the
+    campaign, so each persona reads and writes it once, over a campaign it is listed
+    in (its root declaration rather than a topic's, when this home keeps one)."""
+    if not moved:
+        return []
+    campaigns = {trust.campaign for trust in moved}
+    listed = {name for _, entry in entries if entry["campaign"] in campaigns
+              for name in entry.get("personas", [])} | {args.identity}
+
+    def first(trusts: list[Trust]) -> Trust | None:
+        return next((t for t in trusts if t.keyring is None), trusts[0] if trusts else None)
+
+    chosen = []
+    for name in sorted(listed):
+        if not (base / "identities" / f"{name}.json").is_file():
+            continue
+        member_of = {entry["campaign"] for _, entry in entries
+                     if name in entry.get("personas", [])}
+        chosen.append((name, first([t for t in moved if t.campaign in member_of])
+                       or first(moved)))
+    return chosen
+
+
+def _regrant(args, base: Path, name: str, via: Trust, old: str, to: str) -> dict:
+    """Persona `name`'s grants on `old`, published again over `via` (bound to `to`)
+    unless --dry-run, and the invites it has to mint again."""
+    signer = load_identity(name, base=base).signer(timeout_s=args.timeout_seconds)
+    try:
+        with CampaignSession(via, signer, timeout_s=args.timeout_seconds) as session:
+            box = Dropbox(session, state_path=base / "mail" / f"{name}.json",
+                          user_home=Path.home(), profile_home=base)
+            plan = _regrant_plan(box, old, now(session.clock))
+            done = [] if args.dry_run else [
+                box.grant(g.grantee, scope=g.scope, parts=g.parts, trust=g.trust,
+                          read_replies=g.read_replies, until=g.expires_at)
+                for g in plan["grants"]]
+    except (RelayError, ws.WebSocketError) as exc:
+        raise ProfileError(f"persona {name!r} could not read its grants over {to}: {exc}. The "
+                           "relay must answer to its new URL (NCLI_NIP11_URL) before a home "
+                           "moves onto it. No file of this home was written") from exc
+    return {"persona": name, "npub": bech32.npub(signer.pubkey),
+            "grants": [{**grant.to_dict(), "replaces": list(grant.proof)}
+                       for grant in plan["grants"]],
+            "regranted": [grant.proof[-1] for grant in done],
+            "already_on_new": plan["already_on_new"],
+            "invites_to_remint": plan["invites_to_remint"]}
 
 
 # ----------------------------------------------------------------------------- inbox
@@ -2537,6 +2778,18 @@ def build_parser(prog: str = "nostr-mailbox",
     p = add(relay, "revoke", cmd_relay_revoke, "remove a member (operator)")
     reach(p)
     p.add_argument("pubkey", help="npub or hex")
+    p = add(relay, "move", cmd_relay_move,
+            "move this home onto the relay's new public URL: rewrite the declarations, org "
+            "registry and keyrings that name the old one, and publish again, bound to the "
+            "new one, every mailbox grant this home's keys hold in force on the old one")
+    p.add_argument("--to", required=True,
+                   help="the relay's new public (NIP-42) URL in canonical form, e.g. "
+                        "wss://relay.example.com/wire")
+    p.add_argument("--from", dest="from_url",
+                   help="the URL it moves from (default: the declaration's relay_auth_url, "
+                        "else its relay)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the plan as JSON; write and publish nothing")
 
     p = add(sub, "todo", cmd_todo, "drop ONE pointer into inbox")
     p.add_argument("message", nargs="?", help="the pointer ('-' or omitted: stdin)")

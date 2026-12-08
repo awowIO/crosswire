@@ -62,6 +62,7 @@ from ..storage.profile import (
     Route,
     Trust,
     admit,
+    canonical_relay_url,
     decrypt_record,
     encode,
     fields,
@@ -415,8 +416,8 @@ class CampaignSession:
         self.declared = trust
         if keyring is not None:
             keyring.held_by(signer)
-            if (keyring.name, keyring.campaign, keyring.relay) != (
-                    trust.keyring, trust.campaign, trust.relay_auth_url or trust.relay):
+            if (keyring.name, keyring.campaign, canonical_relay_url(keyring.relay, "keyring relay")
+                    ) != (trust.keyring, trust.campaign, trust.relay_auth_url or trust.relay):
                 raise ProfileError("keyring does not belong to this topic, campaign and relay")
         self.keyring, self.sync_keys = keyring, sync_keys
         self.relay = RelayClient(trust.relay, signer, timeout_s=timeout_s,
@@ -495,10 +496,11 @@ class CampaignSession:
         return {pubkey: name for pubkey, name in named.items() if name}
 
     def blobs(self) -> BlossomClient:
-        """The campaign's blob store: its declared origin, or the relay's own."""
+        """The campaign's blob store: its declared `blossom`, or the relay's own
+        (`Trust.blossom_base`), path and all."""
         if self._blobs is None:
             self._blobs = BlossomClient(
-                self.trust.blossom_origin, self.signer, server=self.trust.blossom_server,
+                self.trust.blossom_base, self.signer, server=self.trust.blossom_server,
                 timeout_s=self.timeout_s, allow_cleartext=self.trust.allow_cleartext,
                 vpn_only=self.trust.vpn_only, clock=self.clock)
         return self._blobs

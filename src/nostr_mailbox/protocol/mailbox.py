@@ -213,7 +213,7 @@ class Dropbox:
         owner = invite.pubkey
         if owner == self.me:
             raise MailError("this is your own invite; give it to the person it is for")
-        if invite.values("relay") != [self.relay_name]:
+        if acl.bound_to(invite) != self.relay_name:
             raise MailError(f"the invite is for relay {invite.values('relay')}, not "
                             f"{self.relay_name}; nothing was claimed")
         until = acl._deadline(invite, "claim_until", "expiration")

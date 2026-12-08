@@ -90,6 +90,8 @@ limits:
 # NCLI_NIP11_URL) in a `server` tag.
 blossom:
   enabled: true
+  # Blob URL base. Empty: NCLI_NIP11_URL's scheme and host; a relay under /wire: https://<host>/wire
+  publicURL: ""
   # PUT here; GET or HEAD a blob at /<sha256>[.ext] or /media/<sha256>[.ext]. The
   # Caddyfile and the IngressRoute route exactly these and nothing else.
   uploadPaths: [/upload, /media/upload]

@@ -55,6 +55,61 @@ pyramid) it asks for 500, so a full page is seen as full and a busy second raise
 instead of losing its tail, and an event the relay would cut off fails before it is
 sent. A relay whose NIP-11 document cannot be read is not paged or written to.
 
+## One relay, one URL
+
+A relay is named by one URL: the one a seat signs in its NIP-42 proof, which `ncli`
+compares with its `NCLI_NIP11_URL` character for character, and the one mailbox grants,
+invites, keyrings and the org registry are bound to. Crosswire writes it in one
+canonical form, `scheme://host[:port][/path]`: scheme and host in lowercase, no default
+port (443 for `wss`, 80 for `ws`), no trailing slash, and a path of segments made of
+`A-Za-z0-9._~-` (none empty, `.` or `..`). `WSS://Relay.Example.com:443/wire/` is
+`wss://relay.example.com/wire`. A declaration may spell its relay otherwise: the client
+reads it in this form, signs it, and compares every relay URL a record names in it.
+Anything else (a query, a percent escape, a doubled slash) is refused. Set
+`NCLI_NIP11_URL` to exactly the canonical form.
+
+### A relay under a path
+
+A relay may be published under a path of an origin whose root serves something else,
+such as `wss://team.example.com/wire`. `ncli` answers the WebSocket and NIP-11 only at
+`/`, so the edge in front strips `/wire`: `wss://team.example.com/wire` reaches the
+relay's `/`, `https://team.example.com/wire/upload` its `/upload`, and
+`https://team.example.com/wire/<sha256>` and `…/wire/media/<sha256>` its blob paths. Such a
+relay sets `NCLI_NIP11_URL=wss://team.example.com/wire`, and in `relay.yaml`
+`blossom.publicURL: https://team.example.com/wire`, so its blob descriptors name blobs
+under the path (left empty, `ncli` takes the scheme and host of `NCLI_NIP11_URL` and
+drops the path), and `homepage: false` when the origin's root is another application's.
+A blob authorization still names the host alone. Join links carry the path,
+`https://team.example.com/wire/join/#nm1_…`. A seat that dials the relay itself, such
+as `relay = "ws://127.0.0.1:5500"` with `relay_auth_url =
+"wss://team.example.com/wire"`, reaches the relay's root paths, blobs included.
+
+### Moving a relay to a new URL
+
+Changing `NCLI_NIP11_URL` renames the relay: a home that signs the old URL is turned
+away, and every grant and invite bound to it is ignored. Once the relay answers to its
+new URL, run on each home:
+
+```bash
+crosswire relay move --to wss://team.example.com/wire --dry-run
+crosswire relay move --to wss://team.example.com/wire
+```
+
+`--dry-run` prints the whole plan as JSON and writes and publishes nothing. A real run
+rewrites, each file atomically and only where it names the old URL (`--from`, by
+default the declaration's own `relay_auth_url`, else its `relay`): `relay_auth_url` in
+every declaration, topics included, and `relay` where that is the old URL too (another
+dial address, such as a port-forward, is kept); `relay` in the org registry; and
+`relay` in every keyring. Then each persona of the moved campaigns publishes again,
+signed by the same key and bound to the new URL, every mailbox grant it holds in force
+on the old one. An invite is single-use and bound to the URL it was minted for, so none
+is carried over: the plan lists each mailbox invite (`acl invite`) nobody's claim was
+confirmed for, and each topic invite nobody redeemed, to be minted again. A member's
+home moves its files and publishes nothing. `--to` must already be in canonical form.
+Every file is read and checked before anything is written, and a file that cannot be
+read stops the move with nothing written; a move that stopped part-way is finished by
+running it again with `--from <old url>`.
+
 ## One host, one command: `relay init`
 
 On a host with Docker Engine and Compose v2, a DNS name pointing at it and inbound TCP

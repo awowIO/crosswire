@@ -1,6 +1,8 @@
 """Blossom: blobs addressed by their SHA-256, for what does not belong in an event
 (reproducer fixtures, patches, wave artifacts). An event carries the 64-hex digest; the
-bytes live at `/<sha256>` on the blob server.
+bytes live at `<base>/<sha256>` on the blob server, and are uploaded to `<base>/upload`.
+The base is a URL whose path may be empty (`https://h`, the relay's root paths) or not
+(`https://h/wire`, a relay published under a path behind an edge that strips it).
 
 Two rules the client never relaxes. Bytes that come back are hashed, and a digest that
 is not the one asked for raises: a download is written to its destination only after it
@@ -10,7 +12,8 @@ digest, and the server's answer must name it too.
 Authorization is a signed kind-24242 event, sent as `Authorization: Nostr <token>`
 where the token is the event as unpadded base64url (the encoding of a JWT segment). It
 names the verb, the blob's hash, an expiry `AUTH_TTL_S` seconds ahead, and the server
-it is for: a `server` tag carrying the blob server's public `host[:port]`. The relay's
+it is for: a `server` tag carrying the blob server's public `host[:port]` (a host, never a
+path: the relay takes it from the scheme and host of its NCLI_NIP11_URL). The relay's
 own Blossom refuses a token that does not name it, so a token signed for one server is
 no use on another. A content hash is not a secret: the server has to check who is
 asking, which is why downloads are signed as well."""
@@ -32,6 +35,7 @@ from urllib.parse import urlsplit
 from ..crypto.event import HEX64, Clock, dumps, now, unsigned
 from ..errors import NostrError
 from ..storage.identity import BLOSSOM_AUTH_KIND, Signer
+from ..storage.profile import ProfileError, canonical_blob_url
 from . import transport
 from .relay import DEFAULT_WAIT_S, MAX_MESSAGE_BYTES
 from .ws import CleartextRefused, is_loopback
@@ -77,33 +81,30 @@ def sha256_file(path: str | Path) -> tuple[str, int]:
 
 
 class BlossomClient:
-    def __init__(self, origin: str, signer: Signer, *, server: str | None = None,
+    def __init__(self, base: str, signer: Signer, *, server: str | None = None,
                  timeout_s: float = DEFAULT_WAIT_S,
                  allow_cleartext: bool = False, clock: Clock = time.time,
                  max_blob_bytes: int = MAX_BLOB_BYTES, vpn_only: bool = False):
-        """`origin` is where requests go. `server` is the `host[:port]` the blob server
-        knows itself by, when that differs: a seat inside the cluster dials the Service
-        and still has to name the public host in what it signs. `max_blob_bytes` is the
-        most this client reads for one blob."""
+        """`base` is where requests go: `<base>/upload` and `<base>/<sha256>`, an
+        http(s) URL with an optional path (`Trust.blossom_base`), made canonical
+        (`profile.canonical_blob_url`). `server` is the `host[:port]` the blob server
+        knows itself by, when that differs from the host dialled: a seat inside the
+        cluster dials the Service and still has to name the public host in what it
+        signs. `max_blob_bytes` is the most this client reads for one blob."""
         try:
-            parts = urlsplit(origin)
-            _ = parts.port                          # reading it is what rejects a bad port
-        except ValueError as exc:
-            raise BlossomError(f"blob server {origin!r} is not a usable URL: {exc}") from exc
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise BlossomError(f"blob server must be an http(s) origin, got {origin!r}")
-        if (parts.username is not None or parts.password is not None or parts.query
-                or parts.fragment or parts.path not in ("", "/")):
-            raise BlossomError(
-                f"blob server must be an origin (scheme, host, optional port) with no path, "
-                f"query or credentials, got {origin!r}: requests go to /upload and /<sha256>")
+            self.base = canonical_blob_url(base, "blob server")
+        except ProfileError as exc:
+            raise BlossomError(f"{exc}: requests go to <base>/upload and <base>/<sha256>"
+                               ) from exc
+        parts = urlsplit(self.base)
         if (parts.scheme == "http" and not allow_cleartext
                 and not is_loopback(parts.hostname)):
             raise CleartextRefused(
-                f"{origin} is cleartext to a host that is not loopback; use https://, or "
+                f"{base} is cleartext to a host that is not loopback; use https://, or "
                 "declare allow_cleartext for a server on a private cluster network")
-        self.origin = f"{parts.scheme}://{parts.netloc}"
+        self.origin = f"{parts.scheme}://{parts.netloc}"     # the base without its path
         self.server = server or parts.netloc
+        self._prefix = parts.path                             # "" or "/seg[/seg…]"
         self._parts, self.signer = parts, signer
         self.timeout_s, self.clock = timeout_s, clock
         self.max_blob_bytes = max_blob_bytes
@@ -130,16 +131,16 @@ class BlossomClient:
                  body=None, headers: dict | None = None):
         conn = self._connection()
         try:
-            conn.request(method, path, body=body, headers={
+            conn.request(method, self._prefix + path, body=body, headers={
                 "Authorization": self._authorization(verb, sha256), **(headers or {})})
             return conn, conn.getresponse()
         except TimeoutError as exc:
             conn.close()
-            raise BlossomError(f"{method} {self.origin}{path} gave no answer in "
+            raise BlossomError(f"{method} {self.base}{path} gave no answer in "
                                f"{self.timeout_s}s") from exc
         except (OSError, http.client.HTTPException) as exc:     # refused, reset, DNS, TLS
             conn.close()
-            raise BlossomError(f"{method} {self.origin}{path} failed: {exc}") from exc
+            raise BlossomError(f"{method} {self.base}{path} failed: {exc}") from exc
 
     def _read(self, response, what: str, amount: int) -> bytes:
         try:
@@ -176,13 +177,13 @@ class BlossomClient:
         try:
             got = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise BlossomError(f"{self.origin} answered the upload with non-JSON: {exc}") from exc
+            raise BlossomError(f"{self.base} answered the upload with non-JSON: {exc}") from exc
         if not isinstance(got, dict) or got.get("sha256") != sha256:
             raise DigestMismatch(
-                f"{self.origin} stored the upload under "
+                f"{self.base} stored the upload under "
                 f"{got.get('sha256') if isinstance(got, dict) else got!r}, "
                 f"not the {sha256} that was sent")
-        return Blob(sha256=sha256, size=size, url=str(got.get("url") or f"{self.origin}/{sha256}"),
+        return Blob(sha256=sha256, size=size, url=str(got.get("url") or f"{self.base}/{sha256}"),
                     type=str(got.get("type") or "application/octet-stream"))
 
     # ------------------------------------------------------------------------ verbs
@@ -193,7 +194,7 @@ class BlossomClient:
                                                 "Content-Length": str(len(data))})
         with contextlib.closing(conn):
             if response.status not in (200, 201):
-                raise self._refuse("PUT", f"{self.origin}/upload", response)
+                raise self._refuse("PUT", f"{self.base}/upload", response)
             return self._descriptor(
                 self._bounded(response, "the upload answer", MAX_ANSWER_BYTES), sha256, len(data))
 
@@ -207,7 +208,7 @@ class BlossomClient:
                                                     "Content-Length": str(size)})
             with contextlib.closing(conn):
                 if response.status not in (200, 201):
-                    raise self._refuse("PUT", f"{self.origin}/upload", response)
+                    raise self._refuse("PUT", f"{self.base}/upload", response)
                 return self._descriptor(
                     self._bounded(response, "the upload answer", MAX_ANSWER_BYTES), sha256, size)
 
@@ -220,7 +221,7 @@ class BlossomClient:
                 return True
             if response.status == 404:
                 return False
-            raise self._refuse("HEAD", f"{self.origin}/{sha256}", response)
+            raise self._refuse("HEAD", f"{self.base}/{sha256}", response)
 
     def download(self, sha256: str) -> bytes:
         """The blob's bytes, verified. `DigestMismatch` if the server sent anything else."""
@@ -228,12 +229,12 @@ class BlossomClient:
         conn, response = self._request("GET", f"/{sha256}", "get", sha256)
         with contextlib.closing(conn):
             if response.status != 200:
-                raise self._refuse("GET", f"{self.origin}/{sha256}", response)
+                raise self._refuse("GET", f"{self.base}/{sha256}", response)
             data = self._bounded(response, f"the download of {sha256[:12]}…",
                                  self.max_blob_bytes)
         got = hashlib.sha256(data).hexdigest()
         if got != sha256:
-            raise DigestMismatch(f"{self.origin}/{sha256} returned {len(data):,} bytes "
+            raise DigestMismatch(f"{self.base}/{sha256} returned {len(data):,} bytes "
                                  f"hashing to {got}; discarded")
         return data
 
@@ -246,7 +247,7 @@ class BlossomClient:
         conn, response = self._request("GET", f"/{sha256}", "get", sha256)
         with contextlib.closing(conn):
             if response.status != 200:
-                raise self._refuse("GET", f"{self.origin}/{sha256}", response)
+                raise self._refuse("GET", f"{self.base}/{sha256}", response)
             digest, size = hashlib.sha256(), 0
             fd, partial = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.")
             try:
@@ -260,13 +261,13 @@ class BlossomClient:
                         out.write(chunk)
                 if digest.hexdigest() != sha256:
                     raise DigestMismatch(
-                        f"{self.origin}/{sha256} returned {size:,} bytes hashing to "
+                        f"{self.base}/{sha256} returned {size:,} bytes hashing to "
                         f"{digest.hexdigest()}; discarded, {dest} is untouched")
                 os.replace(partial, dest)
             except BaseException:
                 Path(partial).unlink(missing_ok=True)
                 raise
-        return Blob(sha256=sha256, size=size, url=f"{self.origin}/{sha256}",
+        return Blob(sha256=sha256, size=size, url=f"{self.base}/{sha256}",
                     type=response.getheader("Content-Type") or "application/octet-stream")
 
     @staticmethod

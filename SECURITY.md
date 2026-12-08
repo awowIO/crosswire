@@ -45,7 +45,7 @@ require_encryption = true
   proposal. Automatic spool hooks and `pending_for_me` carry counts only: no peer
   text, id or call to make, and they exit 0. Only an operator-signed message counts
   as a blocker.
-- Under `vpn_only` the local root declaration owns the campaign, relay, blob origin
+- Under `vpn_only` the local root declaration owns the campaign, relay, blob server
   and cleartext allowance. A topic, `--trust` or MCP channel naming another campaign
   or relay is refused, and so is an invite that names one. An invite that asks for
   `vpn_only` on a machine without such a pinned declaration is refused: an address
@@ -81,6 +81,15 @@ revoking a topic member or changing a reader to write-only. Remaining readers re
 new keys in recipient-addressed gift wraps. A former reader can still decrypt any
 ciphertext for epochs whose keys it retained. Relay-wide revocation cuts off relay
 access and leaves the existing encryption keys valid.
+
+**A relay is one URL, and grants are bound to it.** A mailbox grant or invite names the
+relay it was issued on, and a key ring the relay it holds keys for. Each is compared with
+the seat's own relay URL in one canonical form (lowercase scheme and host, no default
+port, no trailing slash), so another spelling of the same URL matches and another URL
+does not. A relay that moves to a new URL leaves every grant bound to the old one inert:
+`crosswire relay move` publishes the owner's grants again on the new URL, under the same
+key and on the same terms, and never carries over an invite, whose code was spent or
+handed out for the old URL.
 
 **The signing key identifies a seat.** The outer gift wrap is signed by an enrolled
 member, so sender and recipient are visible. Mail contents and attachment keys are

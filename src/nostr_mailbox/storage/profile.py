@@ -126,26 +126,84 @@ def profile_name(content: str) -> str | None:
     return None
 
 
-def _url(value, schemes: tuple[str, ...], what: str, *, origin_only: bool):
-    """A parsed URL of one of `schemes` with no credentials, query or fragment, and
-    (for an origin) no path: nothing this client would silently ignore."""
+# ------------------------------------------------------------------- canonical URLs
+# A relay is named by one string: the URL its NIP-42 proofs carry, which the relay compares
+# with its own NCLI_NIP11_URL literally, and which grants, invites, keyrings and the org
+# registry are bound to. Two spellings of one relay (`wss://h/`, `wss://h:443`, `WSS://H`)
+# must be one string, or a proof is refused and a grant ignored for a slash. So every
+# relay URL is written in one canonical form, and compared in it.
+DEFAULT_PORTS = {"ws": 80, "wss": 443, "http": 80, "https": 443}
+_VISIBLE_ASCII = re.compile(r"[\x21-\x7e]+")
+_HOSTNAME = re.compile(r"[a-z0-9_.-]+")             # what urlsplit leaves, lowercased
+_IPV6 = re.compile(r"[0-9a-f:.]+")
+_SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")          # RFC 3986 unreserved characters
+
+
+def _canonical_url(value, schemes: tuple[str, ...], what: str) -> str:
+    """`value` as `scheme://host[:port][/seg…]`, or `ProfileError` naming `what`.
+
+    The scheme and host lowercased, the host ASCII; no credentials, query or fragment;
+    the scheme's default port dropped; the path empty for `` and `/`, otherwise segments
+    of unreserved characters (`A-Za-z0-9._~-`), none empty, `.` or `..`, with one
+    trailing slash dropped. Anything else is refused rather than guessed at: a percent
+    escape, a dot segment, a doubled slash or a space each name a URL some other
+    program could read as another one."""
     if not isinstance(value, str):
         raise ProfileError(f"{what} must be a string, got {type(value).__name__}")
+    if not _VISIBLE_ASCII.fullmatch(value):
+        raise ProfileError(f"{what} {value!r} is not a usable URL: it must be visible ASCII, "
+                           "with no space or control character")
+    if "?" in value or "#" in value:
+        raise ProfileError(f"{what} must not carry a query or a fragment, got {value!r}")
     try:
         parts = urlsplit(value)
-        _ = parts.port                              # reading it is what rejects a bad port
+        port = parts.port                           # reading it is what rejects a bad port
     except ValueError as exc:
         raise ProfileError(f"{what} {value!r} is not a usable URL: {exc}") from exc
     if parts.scheme not in schemes or not parts.hostname:
         raise ProfileError(f"{what} must be a {'/'.join(schemes)} URL, got {value!r}")
-    if parts.username is not None or parts.password is not None:
+    if "@" in parts.netloc:
         raise ProfileError(f"{what} must not carry credentials")
-    if parts.query or parts.fragment:
-        raise ProfileError(f"{what} must not carry a query or a fragment")
-    if origin_only and parts.path not in ("", "/"):
-        raise ProfileError(f"{what} must be an origin (scheme, host, optional port) with "
-                           f"no path, got {value!r}")
-    return parts
+    host = parts.hostname                           # urlsplit lowercases it
+    if "[" in parts.netloc:
+        if not _IPV6.fullmatch(host):
+            raise ProfileError(f"{what} {value!r} names an IPv6 host that is not one")
+        host = f"[{host}]"
+    elif not _HOSTNAME.fullmatch(host):
+        raise ProfileError(f"{what} {value!r} names a host of characters other than "
+                           "letters, digits, '.', '-' and '_'")
+    if port == 0:
+        raise ProfileError(f"{what} {value!r} names port 0")
+    netloc = host if port in (None, DEFAULT_PORTS[parts.scheme]) else f"{host}:{port}"
+    path = parts.path[:-1] if parts.path.endswith("/") else parts.path
+    for segment in path.split("/")[1:]:
+        if not _SEGMENT.fullmatch(segment) or segment in (".", ".."):
+            raise ProfileError(
+                f"{what} {value!r} has a path that is not /segment[/segment…]: each segment "
+                "is letters, digits, '.', '_', '~' or '-', and none is empty, '.' or '..'")
+    return f"{parts.scheme}://{netloc}{path}"
+
+
+def canonical_relay_url(value, what: str = "relay") -> str:
+    """The one spelling of a relay's ws:// or wss:// URL: `scheme://host[:port][/path]`.
+
+    `WSS://Relay.Example:443/wire/` is `wss://relay.example/wire`; `wss://h/` is
+    `wss://h`. A relay URL is declared, signed, written and compared in this form only
+    (`Trust` makes every one it holds canonical), so the NIP-42 URL a seat signs is the
+    string the relay's NCLI_NIP11_URL must say, character for character. `ProfileError`,
+    naming `what`, for anything that is not a relay URL (see `_canonical_url`)."""
+    return _canonical_url(value, ("ws", "wss"), what)
+
+
+def canonical_blob_url(value, what: str = "blossom") -> str:
+    """An http(s) blob server base in the same canonical form, path kept."""
+    return _canonical_url(value, ("http", "https"), what)
+
+
+def http_base(relay_url: str) -> str:
+    """The HTTP side of a canonical relay URL, path kept: wss→https, ws→http."""
+    parts = urlsplit(relay_url)
+    return f"{'https' if parts.scheme == 'wss' else 'http'}://{parts.netloc}{parts.path}"
 
 
 # ------------------------------------------------------------------------ epoch keys
@@ -198,12 +256,16 @@ class EpochKeys:
 @dataclass(frozen=True)
 class Trust:
     """What a campaign pins before any seat dials out. Loaded from the campaign's own
-    `nostr.toml`; there is no default relay and no built-in roster."""
+    `nostr.toml`; there is no default relay and no built-in roster.
+
+    `relay`, `relay_auth_url` and `blossom` are made canonical when a Trust is built
+    (`canonical_relay_url`), so everything a Trust signs, writes or compares names a
+    relay in the one form the relay itself is configured with."""
     relay: str
     campaign: str
     operator_pubkeys: frozenset[str]
     group: str | None = None                 # NIP-29 group id; adds an `h` tag when set
-    blossom: str | None = None               # a separate blob origin; the relay's if unset
+    blossom: str | None = None               # a separate blob server base; the relay's if unset
     lead_pubkeys: frozenset[str] = frozenset()       # may also write the Route Board
     reviewer_pubkeys: frozenset[str] = frozenset()   # may also decide claims
     allow_cleartext: bool = False            # ws:// or http:// beyond loopback
@@ -232,11 +294,12 @@ class Trust:
     _ROSTERS = ("operator_pubkeys", "lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys")
 
     def __post_init__(self) -> None:
-        _url(self.relay, ("ws", "wss"), "relay", origin_only=False)
+        object.__setattr__(self, "relay", canonical_relay_url(self.relay, "relay"))
         if self.relay_auth_url is not None:
-            _url(self.relay_auth_url, ("ws", "wss"), "relay_auth_url", origin_only=False)
+            object.__setattr__(self, "relay_auth_url",
+                               canonical_relay_url(self.relay_auth_url, "relay_auth_url"))
         if self.blossom is not None:
-            _url(self.blossom, ("http", "https"), "blossom", origin_only=True)
+            object.__setattr__(self, "blossom", canonical_blob_url(self.blossom, "blossom"))
         slug(self.campaign, "campaign")
         if self.mcp_persona is not None:
             slug(self.mcp_persona, "mcp_persona")
@@ -421,20 +484,28 @@ class Trust:
 
     # ---- where blobs live
     @property
+    def blossom_base(self) -> str:
+        """The URL blob requests go under (`<base>/upload`, `<base>/<sha256>`): the
+        declared `blossom`, else the relay's own Blossom at the address this seat dials
+        (`relay`, wss→https and ws→http), its path kept. A relay published under a path
+        (`wss://h/wire`, behind an edge that strips `/wire`) has its blobs at
+        `https://h/wire/…`; a seat that dials the relay itself (`ws://127.0.0.1:5500`,
+        naming `wss://h/wire` in `relay_auth_url`) reaches the relay's root paths."""
+        return self.blossom if self.blossom is not None else http_base(self.relay)
+
+    @property
     def blossom_origin(self) -> str:
-        """The origin blobs are fetched from: the declared one, else the relay's own
-        (the relay serves Blossom beside its WebSocket), wss→https and ws→http."""
-        if self.blossom is not None:
-            parts = urlsplit(self.blossom)
-            return f"{parts.scheme}://{parts.netloc}"
-        parts = urlsplit(self.relay)
-        return f"{'https' if parts.scheme == 'wss' else 'http'}://{parts.netloc}"
+        """The scheme and host of `blossom_base`, without its path: where a page the
+        blob server's host serves at its root is linked."""
+        parts = urlsplit(self.blossom_base)
+        return f"{parts.scheme}://{parts.netloc}"
 
     @property
     def blossom_server(self) -> str:
         """The `host[:port]` a blob authorization must name. For the relay's own
-        Blossom that is the relay's public name, which is `relay_auth_url` when a seat
-        dials the relay by another address."""
+        Blossom that is the host of the relay's public name, which is `relay_auth_url`
+        when a seat dials the relay by another address; a path in it is no part of it
+        (the relay checks the host it takes from its NCLI_NIP11_URL)."""
         if self.blossom is not None:
             return urlsplit(self.blossom).netloc
         return urlsplit(self.relay_auth_url or self.relay).netloc

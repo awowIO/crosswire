@@ -314,6 +314,17 @@ nostr-mailbox topic revoke wave-7 BOB_NPUB
 nostr-mailbox relay revoke BOB_NPUB --kubectl
 ```
 
+## Move a home to the relay's new URL
+
+When the relay is renamed (a new `NCLI_NIP11_URL`, such as a path on another origin),
+each home moves onto it once the relay answers to the new URL, re-granting its mailbox
+grants there. See [Moving a relay to a new URL](self-hosting-and-relays.md#moving-a-relay-to-a-new-url).
+
+```bash
+crosswire relay move --to wss://relay.example.com/wire --dry-run
+crosswire relay move --to wss://relay.example.com/wire
+```
+
 ## Keep keys under the OS vault
 
 A home's identity files (the nsec of a local key) and keyrings (a topic's epoch keys)
