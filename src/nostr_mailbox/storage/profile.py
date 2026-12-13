@@ -38,6 +38,7 @@ from ..crypto import bech32, nip44
 from ..crypto.event import HEX64, Event, InvalidEvent, verify_event
 from ..errors import NostrError
 from ..output import safe_text
+from ..protocol import transport
 from ..switches import enabled
 from . import vault
 from ._files import PRIVATE
@@ -286,11 +287,13 @@ class Trust:
     require_encryption: bool = False
     relay_pubkey: str | None = None
     mcp_persona: str | None = None
+    dial_address: str | None = None          # numeric ip:port to dial instead of DNS
 
     _KEYS = frozenset({"schema", "relay", "campaign", "operator_pubkeys", "group",
                        "blossom", "lead_pubkeys", "reviewer_pubkeys", "allow_cleartext",
                        "relay_auth_url", "campaign_key", "keyring", "vpn_only",
-                       "require_encryption", "relay_pubkey", "invite_pubkeys", "mcp_persona"})
+                       "require_encryption", "relay_pubkey", "invite_pubkeys", "mcp_persona",
+                       "dial_address"})
     _ROSTERS = ("operator_pubkeys", "lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys")
 
     def __post_init__(self) -> None:
@@ -311,6 +314,13 @@ class Trust:
             if type(flag) is not bool:
                 raise ProfileError(f"{name} must be true or false")
             object.__setattr__(self, name, enabled(f"CROSSWIRE_{name.upper()}", flag))
+        if self.dial_address is not None:
+            try:
+                _, _, canonical = transport.parse_ip_port(
+                    self.dial_address, "dial_address", vpn_only=self.vpn_only)
+            except NostrError as exc:
+                raise ProfileError(str(exc)) from exc
+            object.__setattr__(self, "dial_address", canonical)
         if self.relay_pubkey is not None:
             if not isinstance(self.relay_pubkey, str):
                 raise ProfileError("relay_pubkey must be an npub or hex key")
@@ -412,6 +422,7 @@ class Trust:
                        vpn_only=raw.get("vpn_only", False), relay_pubkey=raw.get("relay_pubkey"),
                        require_encryption=raw.get("require_encryption", False),
                        mcp_persona=raw.get("mcp_persona"),
+                       dial_address=raw.get("dial_address"),
                        campaign_key=ck, keyring=raw.get("keyring"), **rosters)
         except ProfileError as exc:
             raise ProfileError(f"{source}: {exc}") from exc

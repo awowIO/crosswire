@@ -439,3 +439,95 @@ def test_join_never_installs_plugins_or_code(tmp_path, monkeypatch, capsys):
         joined = json.loads(capsys.readouterr().out)
     assert joined["joined"] == relay.url and "installed" not in joined
     assert not ran.exists(), ran.read_text() if ran.exists() else ""
+
+
+def test_dial_address_validation_propagation_and_invite_isolation(tmp_path):
+    """dial_address accepts only numeric ip:port endpoints; under vpn_only it must be
+    loopback or corporate VPN; it propagates from root nostr.toml to topics and is never
+    exported in or accepted from nm1_ invite tokens."""
+    import base64
+
+    from nostr_mailbox.storage.profile import ProfileError
+
+    signer = LocalSigner(secp256k1.generate_secret())
+    ok = Trust("wss://relay.internal.example/wire", "acme", frozenset({signer.pubkey}),
+               vpn_only=True, dial_address="100.64.0.10:8444")
+    assert ok.dial_address == "100.64.0.10:8444"
+
+    v6 = Trust("wss://relay.internal.example/wire", "acme", frozenset({signer.pubkey}),
+               vpn_only=True, dial_address="[fd7a:115c:a1e0::1]:8444")
+    assert v6.dial_address == "[fd7a:115c:a1e0::1]:8444"
+
+    for bad_dial in ("relay.internal.example:8444", "100.64.0.10", "100.64.0.10:0",
+                     "100.64.0.10:70000", "203.0.113.10:443"):
+        with pytest.raises(ProfileError):
+            Trust("wss://relay.internal.example/wire", "acme", frozenset({signer.pubkey}),
+                  vpn_only=True, dial_address=bad_dial)
+
+    # Persisted locally in nostr.toml and inherited by topics, never leaked into nm1_ invites.
+    home = tmp_path / "home"
+    declare(home / "nostr.toml", ok)
+    assert Trust.load(home / "nostr.toml").dial_address == "100.64.0.10:8444"
+
+    topic = Trust("wss://relay.internal.example/wire", "acme", frozenset({signer.pubkey}),
+                  group="ops", keyring="ops")
+    declare(home / "topics" / "ops.toml", topic)
+    args = cli.build_parser().parse_args(["--home", str(home), "--topic", "ops", "status"])
+    loaded_topic = cli._load_declaration(args, home / "topics" / "ops.toml")
+    assert loaded_topic.vpn_only is True
+    assert loaded_topic.dial_address == "100.64.0.10:8444"
+
+    token = cli._encode_invite_token(ok, "invite-code-1")
+    _, bundle, _, _ = cli._decode_invite_token(token)
+    assert "dial_address" not in bundle
+
+    # An invite token smuggling dial_address is refused.
+    smuggled = {**bundle, "code": "invite-code-1", "dial_address": "127.0.0.1:8444"}
+    bad_token = "nm1_" + base64.urlsafe_b64encode(
+        json.dumps(smuggled).encode()).rstrip(b"=").decode()
+    with pytest.raises(ProfileError, match="local transport setting"):
+        cli._decode_invite_token(bad_token)
+
+
+def test_dial_address_skips_dns_and_enforces_vpn_only(monkeypatch):
+    """With dial_address set, transport.dial performs zero DNS lookups and dials the
+    numeric endpoint directly while keeping the canonical URL hostname for HTTP Host and
+    TLS SNI; vpn_only still refuses any non-VPN numeric dial_address."""
+    import socket
+    from urllib.parse import urlsplit
+
+    from nostr_mailbox.protocol import relay as relay_mod
+    from nostr_mailbox.protocol import transport
+
+    def _no_dns(*args, **kwargs):
+        raise AssertionError(f"unexpected DNS resolution: {args}")
+
+    with LoopbackRelay(member_claims=True) as relay:
+        parts = urlsplit(relay.url)
+        monkeypatch.setattr(socket, "getaddrinfo", _no_dns)
+        signer = LocalSigner(secp256k1.generate_secret())
+        relay.add_member(signer.pubkey)
+
+        info = relay_mod.fetch_info(
+            "ws://relay.internal.example",
+            allow_cleartext=True,
+            vpn_only=True,
+            dial_address=f"{parts.hostname}:{parts.port}",
+        )
+        assert info.auth_required and info.membership_required
+        with relay_mod.RelayClient(
+            "ws://relay.internal.example",
+            signer,
+            auth_url=relay.url,
+            allow_cleartext=True,
+            vpn_only=True,
+            dial_address=f"{parts.hostname}:{parts.port}",
+        ) as client:
+            assert client.limits().auth_required
+
+        with pytest.raises(NostrError, match="VPN-only transport refused 203.0.113.10:443"):
+            transport.dial(
+                ("relay.internal.example", 443), 2.0,
+                vpn_only=True,
+                dial_address="203.0.113.10:443",
+            )

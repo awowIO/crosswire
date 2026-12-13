@@ -311,7 +311,8 @@ def _tokens(value: str) -> set[str]:
 
 
 def connect(url: str, *, timeout_s: float, allow_cleartext: bool = False,
-            max_message_bytes: int | None = None, vpn_only: bool = False) -> WebSocket:
+            max_message_bytes: int | None = None, vpn_only: bool = False,
+            dial_address: str | None = None) -> WebSocket:
     """Dial `url` and complete the opening handshake within `timeout_s`."""
     try:
         parts = urlsplit(url)
@@ -329,7 +330,8 @@ def connect(url: str, *, timeout_s: float, allow_cleartext: bool = False,
     deadline = time.monotonic() + timeout_s
     try:
         sock = transport.dial((parts.hostname, port), timeout_s, vpn_only=vpn_only,
-                              loopback_only=not secure and not allow_cleartext)
+                              loopback_only=not secure and not allow_cleartext,
+                              dial_address=dial_address)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if secure:
             sock = ssl.create_default_context().wrap_socket(

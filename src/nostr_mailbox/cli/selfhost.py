@@ -82,7 +82,7 @@ class SelfHostError(NostrError):
 
 # ------------------------------------------------------------------------- probe
 def probe(url: str, *, timeout_s: float, allow_cleartext: bool = False,
-          vpn_only: bool = False) -> dict:
+          vpn_only: bool = False, dial_address: str | None = None) -> dict:
     """Whether the relay at `url` is ready for Crosswire's private mode, from its NIP-11
     document and one passive WebSocket. Read-only: nothing is published, and no AUTH,
     REQ or EVENT is sent. A cleartext URL to a host that is not loopback is refused
@@ -98,12 +98,13 @@ def probe(url: str, *, timeout_s: float, allow_cleartext: bool = False,
     info, nip11_error = None, None
     try:
         info = fetch_info(url, timeout_s=timeout_s, allow_cleartext=allow_cleartext,
-                          vpn_only=vpn_only)
+                          vpn_only=vpn_only, dial_address=dial_address)
     except RelayError as exc:
         nip11_error = str(exc)
     try:
         socket = listen_for_challenge(url, timeout_s=timeout_s,
-                                      allow_cleartext=allow_cleartext, vpn_only=vpn_only)
+                                      allow_cleartext=allow_cleartext, vpn_only=vpn_only,
+                                      dial_address=dial_address)
     except ws.WebSocketError as exc:
         socket = {"challenge_on_connect": False, "waited_seconds": None, "heard": [],
                   "closed_by_relay": False, "error": str(exc)}

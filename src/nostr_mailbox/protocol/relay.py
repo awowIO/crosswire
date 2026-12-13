@@ -168,7 +168,7 @@ def http_origin(url: str) -> tuple[str, str, int | None, str]:
 
 def fetch_info(url: str, *, timeout_s: float = DEFAULT_WAIT_S,
                allow_cleartext: bool = False, vpn_only: bool = False,
-               relay_pubkey: str | None = None) -> RelayInfo:
+               relay_pubkey: str | None = None, dial_address: str | None = None) -> RelayInfo:
     """The relay's NIP-11 document, read over HTTP from the same address clients dial."""
     scheme, host, port, path = http_origin(url)
     if scheme == "http" and not allow_cleartext and not ws.is_loopback(host):
@@ -176,7 +176,8 @@ def fetch_info(url: str, *, timeout_s: float = DEFAULT_WAIT_S,
             f"{url} is cleartext to a host that is not loopback; use wss://, or declare "
             "allow_cleartext for a relay reached over a private cluster network")
     conn = transport.http_connection(scheme, host, port, timeout_s, vpn_only=vpn_only,
-                                     loopback_only=scheme == "http" and not allow_cleartext)
+                                     loopback_only=scheme == "http" and not allow_cleartext,
+                                     dial_address=dial_address)
     try:
         with contextlib.closing(conn):
             conn.request("GET", path, headers={"Accept": NIP11_ACCEPT})
@@ -235,7 +236,8 @@ def page_limit_for(max_limit: int | None) -> int:
 
 
 def listen_for_challenge(url: str, *, timeout_s: float,
-                         allow_cleartext: bool = False, vpn_only: bool = False) -> dict:
+                         allow_cleartext: bool = False, vpn_only: bool = False,
+                         dial_address: str | None = None) -> dict:
     """Open one WebSocket to `url`, send nothing, and report whether the relay sends a
     NIP-42 AUTH challenge before `timeout_s` passes. What else it says first (NOTICEs,
     anything unexpected) is kept, and the socket is closed. Read-only by construction:
@@ -244,7 +246,7 @@ def listen_for_challenge(url: str, *, timeout_s: float,
     deadline = started + timeout_s
     heard: list[str] = []
     socket_ = ws.connect(url, timeout_s=timeout_s, allow_cleartext=allow_cleartext,
-                         vpn_only=vpn_only,
+                         vpn_only=vpn_only, dial_address=dial_address,
                          max_message_bytes=MAX_MESSAGE_BYTES)
     try:
         while True:
@@ -334,13 +336,14 @@ class RelayClient:
     def __init__(self, url: str, signer: Signer, *, timeout_s: float = DEFAULT_WAIT_S,
                  allow_cleartext: bool = False, clock: Clock = time.time,
                  auth_url: str | None = None, vpn_only: bool = False,
-                 relay_pubkey: str | None = None):
+                 relay_pubkey: str | None = None, dial_address: str | None = None):
         """`auth_url` is the URL the relay knows itself by, when that differs from the
         one dialled: a seat inside the cluster dials the Service, and the relay still
         expects its public wss:// URL in the NIP-42 proof."""
         self.url, self.signer, self.timeout_s = url, signer, timeout_s
         self.auth_url = auth_url or url
         self.vpn_only, self.relay_pubkey = vpn_only, relay_pubkey
+        self.dial_address = dial_address
         self.allow_cleartext, self.clock = allow_cleartext, clock
         # Relay notices are kept as the first, the latest and a count: enough to
         # diagnose with, and a relay that floods them cannot grow this.
@@ -374,6 +377,7 @@ class RelayClient:
             self.limits()  # check the pin before disclosing a NIP-42 proof
         self._ws = ws.connect(self.url, vpn_only=self.vpn_only, timeout_s=self.timeout_s,
                               allow_cleartext=self.allow_cleartext,
+                              dial_address=self.dial_address,
                               max_message_bytes=MAX_MESSAGE_BYTES)
         deadline = self._deadline()
         try:
@@ -437,7 +441,8 @@ class RelayClient:
             try:
                 info = fetch_info(self.url, timeout_s=self.timeout_s,
                                   allow_cleartext=self.allow_cleartext, vpn_only=self.vpn_only,
-                                  relay_pubkey=self.relay_pubkey)
+                                  relay_pubkey=self.relay_pubkey,
+                                  dial_address=self.dial_address)
             except RelayError as exc:
                 raise type(exc)(
                     f"{exc}. Its max_limit and max_message_length bound every page read "

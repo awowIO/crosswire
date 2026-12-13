@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from ..crypto import bech32, nip44
 from ..crypto.event import DEFAULT_WAIT_S, HEX64, Clock, Event, now, supersedes
@@ -423,7 +424,8 @@ class CampaignSession:
         self.relay = RelayClient(trust.relay, signer, timeout_s=timeout_s,
                                  allow_cleartext=trust.allow_cleartext, clock=clock,
                                  auth_url=trust.relay_auth_url, vpn_only=trust.vpn_only,
-                                 relay_pubkey=trust.relay_pubkey)
+                                 relay_pubkey=trust.relay_pubkey,
+                                 dial_address=trust.dial_address)
         self.rejected: list[tuple[str, str]] = []
         # Events read on an ungrouped campaign root that carry a NIP-29 group (`h`) tag:
         # a topic's records, which share the root's routing tags. Never admitted, and
@@ -499,10 +501,16 @@ class CampaignSession:
         """The campaign's blob store: its declared `blossom`, or the relay's own
         (`Trust.blossom_base`), path and all."""
         if self._blobs is None:
+            same_origin = (
+                self.trust.blossom is None
+                or urlsplit(self.trust.blossom).netloc == urlsplit(self.trust.relay).netloc
+            )
             self._blobs = BlossomClient(
                 self.trust.blossom_base, self.signer, server=self.trust.blossom_server,
                 timeout_s=self.timeout_s, allow_cleartext=self.trust.allow_cleartext,
-                vpn_only=self.trust.vpn_only, clock=self.clock)
+                vpn_only=self.trust.vpn_only,
+                dial_address=self.trust.dial_address if same_origin else None,
+                clock=self.clock)
         return self._blobs
 
     # ------------------------------------------------- blobs under the epoch keys

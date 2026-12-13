@@ -84,7 +84,8 @@ class BlossomClient:
     def __init__(self, base: str, signer: Signer, *, server: str | None = None,
                  timeout_s: float = DEFAULT_WAIT_S,
                  allow_cleartext: bool = False, clock: Clock = time.time,
-                 max_blob_bytes: int = MAX_BLOB_BYTES, vpn_only: bool = False):
+                 max_blob_bytes: int = MAX_BLOB_BYTES, vpn_only: bool = False,
+                 dial_address: str | None = None):
         """`base` is where requests go: `<base>/upload` and `<base>/<sha256>`, an
         http(s) URL with an optional path (`Trust.blossom_base`), made canonical
         (`profile.canonical_blob_url`). `server` is the `host[:port]` the blob server
@@ -109,13 +110,15 @@ class BlossomClient:
         self.timeout_s, self.clock = timeout_s, clock
         self.max_blob_bytes = max_blob_bytes
         self.vpn_only = vpn_only
+        self.dial_address = dial_address
         self.loopback_only = parts.scheme == "http" and not allow_cleartext
 
     def _connection(self) -> http.client.HTTPConnection:
         host, port = self._parts.hostname, self._parts.port
         return transport.http_connection(self._parts.scheme, host, port, self.timeout_s,
                                          vpn_only=self.vpn_only,
-                                         loopback_only=self.loopback_only)
+                                         loopback_only=self.loopback_only,
+                                         dial_address=self.dial_address)
 
     def _authorization(self, verb: str, sha256: str) -> str:
         stamp = now(self.clock)
