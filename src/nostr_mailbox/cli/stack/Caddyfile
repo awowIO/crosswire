@@ -44,6 +44,7 @@
 		path_regexp ^/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$
 	}
 	handle @blob {
+		header >Cache-Control "private, no-store"
 		reverse_proxy relay:5500
 	}
 

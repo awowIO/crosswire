@@ -110,7 +110,17 @@ spec:
     - match: 'Host(`relay.example.com`) && (Method(`GET`) || Method(`HEAD`)) && PathRegexp(`^/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$`)'
       kind: Rule
       services: [{ name: nostr-relay, port: 5500 }]
+      middlewares: [{ name: nostr-relay-blob-no-store }]
   tls: { certResolver: le }
+---
+# Override ncli's public, immutable Cache-Control on authenticated Blossom downloads
+# so shared proxies/CDNs cannot cache members-only blobs (RFC 9111 section 3.5).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata: { name: nostr-relay-blob-no-store, namespace: nostr-relay }
+spec:
+  headers:
+    customResponseHeaders: { Cache-Control: "private, no-store" }
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
