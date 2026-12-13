@@ -1050,7 +1050,8 @@ class Console:
         trust = self.need_trust()
         return fetch_info(trust.relay, timeout_s=self.timeout_s,
                           allow_cleartext=trust.allow_cleartext, vpn_only=trust.vpn_only,
-                          relay_pubkey=trust.relay_pubkey).to_dict()
+                          relay_pubkey=trust.relay_pubkey,
+                          dial_address=trust.dial_address).to_dict()
 
     def state(self) -> dict:
         ident, trust = self.identity(), self.trust()

@@ -288,7 +288,10 @@ def _load_declaration(args, path: Path) -> Trust:
             if _endpoint(trust) != _endpoint(root):
                 raise _vpn_pin_refusal(str(source), root, str(path), trust)
             trust = replace(trust, relay=root.relay, relay_auth_url=root.relay_auth_url,
-                            blossom=root.blossom, allow_cleartext=root.allow_cleartext)
+                            blossom=root.blossom, allow_cleartext=root.allow_cleartext,
+                            dial_address=root.dial_address)
+        elif root.dial_address and _endpoint(trust) == _endpoint(root):
+            trust = replace(trust, dial_address=trust.dial_address or root.dial_address)
         if root.vpn_only or root.require_encryption:
             trust = replace(trust, vpn_only=trust.vpn_only or root.vpn_only,
                             require_encryption=trust.require_encryption or root.require_encryption)
@@ -310,20 +313,26 @@ def _load_declaration(args, path: Path) -> Trust:
 # What a declaration may carry beside its relay, campaign and operators: `_mapping` reads
 # these off a `Trust` and `_write_trust_file` writes them, so a key named here once is
 # kept by both (a policy flag dropped on the way to disk would be a policy turned off).
+# `_LOCAL_SCALARS` are machine-local transport settings (numeric `dial_address`)
+# persisted in local trust files but never exported in or accepted from `nm1_` invite
+# tokens.
 _OPTIONAL_ROSTERS = ("lead_pubkeys", "reviewer_pubkeys", "invite_pubkeys")
 _OPTIONAL_SCALARS = ("group", "blossom", "relay_auth_url", "campaign_key", "keyring",
                      "relay_pubkey", "mcp_persona")
+_LOCAL_SCALARS = ("dial_address",)
 _FLAGS = ("allow_cleartext", "vpn_only", "require_encryption")
 
 
-def _mapping(trust: Trust) -> dict:
-    """A trust as the keys a `nostr.toml` (or a token's bundle) declares."""
+def _mapping(trust: Trust, *, include_local: bool = True) -> dict:
+    """A trust as the keys a `nostr.toml` (or, with `include_local=False`, a token's
+    bundle) declares."""
     out = {"schema": "cf.transport/1", "relay": trust.relay, "campaign": trust.campaign,
            "operator_pubkeys": [bech32.npub(k) for k in sorted(trust.operator_pubkeys)]}
     for roster in _OPTIONAL_ROSTERS:
         if getattr(trust, roster):
             out[roster] = [bech32.npub(k) for k in sorted(getattr(trust, roster))]
-    for attr in _OPTIONAL_SCALARS:
+    scalars = _OPTIONAL_SCALARS + (_LOCAL_SCALARS if include_local else ())
+    for attr in scalars:
         if getattr(trust, attr):
             out[attr] = getattr(trust, attr)
     for flag in _FLAGS:
@@ -348,7 +357,7 @@ def _write_trust_file(path: Path, mapping: dict) -> None:
         for opt in _OPTIONAL_ROSTERS:
             if said.get(opt):
                 lines.append(f"{opt} = {json.dumps(list(said[opt]))}")
-        for scalar in _OPTIONAL_SCALARS:
+        for scalar in (*_OPTIONAL_SCALARS, *_LOCAL_SCALARS):
             if said.get(scalar):
                 lines.append(f"{scalar} = {json.dumps(said[scalar])}")
         for flag in _FLAGS:
@@ -494,7 +503,7 @@ def _encode_invite_token(trust: Trust, code: str, *, member: str | None = None,
     the topic's group code and the epoch keys the newcomer is given. A bearer secret.
     `expires_at` rides in the bundle, so a grant's signature covers it, and a joiner
     refuses the token once it has passed."""
-    bundle = {**_mapping(trust), "code": code, **(extra or {})}
+    bundle = {**_mapping(trust, include_local=False), "code": code, **(extra or {})}
     if member:
         bundle["member"] = member
     if expires_at is not None:
@@ -538,6 +547,10 @@ def _decode_invite_token(token: str) -> tuple[str, dict | None, str | None, dict
                                "new one. Nothing was sent or written")
     extra = {name: data.pop(name) for name in (*TOKEN_EXTRAS, *TOKEN_KEYS, "role")
              if name in data}
+    for local_key in _LOCAL_SCALARS:
+        if local_key in data:
+            raise ProfileError(
+                f"nm1_ invite token must not declare local transport setting {local_key!r}")
     Trust.from_mapping(data, source="nm1_ invite token")
     if extra:
         role = extra.setdefault("role", "read-write")
@@ -943,14 +956,15 @@ def _advertised(trust: Trust, args) -> dict:
     try:
         return fetch_info(trust.relay, timeout_s=args.timeout_seconds,
                           allow_cleartext=trust.allow_cleartext, vpn_only=trust.vpn_only,
-                          relay_pubkey=trust.relay_pubkey).to_dict()
+                          relay_pubkey=trust.relay_pubkey,
+                          dial_address=trust.dial_address).to_dict()
     except RelayError as exc:
         return {"advertises_private": False, "unreadable": str(exc)}
 
 
 def _declared_differently(held: Trust, offered: Trust) -> list[str]:
     """The declaration keys two trusts disagree on: their names, never a value."""
-    a, b = _mapping(held), _mapping(offered)
+    a, b = _mapping(held, include_local=False), _mapping(offered, include_local=False)
     return sorted(key for key in a.keys() | b.keys() if a.get(key) != b.get(key))
 
 
@@ -1032,7 +1046,9 @@ def _redeem_invite(args, decoded, *, pin: Trust | None) -> dict:
                 raise ProfileError("invite conflicts with the pinned campaign relay")
             trust = replace(trust, relay_pubkey=pin.relay_pubkey)
         if pin and pin.vpn_only:
-            trust = replace(trust, vpn_only=True)
+            trust = replace(trust, vpn_only=True, dial_address=pin.dial_address)
+        elif pin and pin.dial_address and _endpoint(trust) == _endpoint(pin):
+            trust = replace(trust, dial_address=trust.dial_address or pin.dial_address)
         if ("grant_author" in extra or trust.require_encryption or offered.require_encryption
                 or (pin and pin.require_encryption)):
             if pin is None and target is None:
@@ -1040,7 +1056,8 @@ def _redeem_invite(args, decoded, *, pin: Trust | None) -> dict:
             if pin is None:
                 raise ProfileError("install a pinned relay and room authorities before joining")
             verified = _grant_trust(pin, offered, extra)
-            trust = replace(verified, vpn_only=verified.vpn_only or trust.vpn_only)
+            trust = replace(verified, vpn_only=verified.vpn_only or trust.vpn_only,
+                            dial_address=trust.dial_address)
             if offered.group:
                 target = _topic_path(args, offered.group)
             elif _mapping(trust) != _mapping(pin):
@@ -1211,8 +1228,15 @@ def cmd_relay_probe(args) -> dict:
     """Read-only: whether any relay qualifies for Crosswire's private mode, from its
     NIP-11 document and one WebSocket that sends nothing. Exit 1 unless it does."""
     pin = _trust_if_declared(args)
+    same_relay = False
+    if pin is not None:
+        try:
+            same_relay = canonical_relay_url(args.url, "relay") == pin.relay
+        except ProfileError:
+            same_relay = False
     report = selfhost.probe(args.url, timeout_s=args.timeout_seconds,
                             vpn_only=bool(pin and pin.vpn_only),
+                            dial_address=pin.dial_address if same_relay else None,
                             allow_cleartext=args.allow_cleartext)
     code = 0 if report["ready_for_private_mode"] else 1
     if args.json:
