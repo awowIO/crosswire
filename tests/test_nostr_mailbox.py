@@ -2316,12 +2316,15 @@ def test_both_edges_admit_the_same_table_of_methods_and_paths():
         "the edges admit exactly the blob paths the relay serves"
     for needed in ("method PUT", "path /upload /media/upload", "method GET HEAD",
                    "header Upgrade websocket", "header Accept application/nostr+json",
+                   'header >Cache-Control "private, no-store"',
                    "respond 404"):
         assert needed in caddy, needed
     for needed in ("Method(`PUT`) && (Path(`/upload`) || Path(`/media/upload`))",
                    "(Method(`GET`) || Method(`HEAD`)) && PathRegexp(",
                    "Path(`/`) && Method(`GET`) && (Header(`Upgrade`, `websocket`) || "
-                   "Header(`Accept`, `application/nostr+json`))"):
+                   "Header(`Accept`, `application/nostr+json`))",
+                   "middlewares: [{ name: nostr-relay-blob-no-store }]",
+                   'customResponseHeaders: { Cache-Control: "private, no-store" }'):
         assert needed in kube, needed
     assert "Path(`/`)\n" not in kube and "&& Path(`/`) " in kube, "no bare any-method root route"
     for needed in ("runAsNonRoot: true", "runAsUser: 65532", "runAsGroup: 65532",
