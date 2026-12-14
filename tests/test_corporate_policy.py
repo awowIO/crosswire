@@ -477,6 +477,24 @@ def test_dial_address_validation_propagation_and_invite_isolation(tmp_path):
     assert loaded_topic.vpn_only is True
     assert loaded_topic.dial_address == "100.64.0.10:8444"
 
+    # A VPN-only default server_trust topic with no dial_address must not erase the root pin
+    # when switching to a secondary topic (reproduces MCP --topic weights -> secondary channel).
+    default_topic = Trust("wss://relay.internal.example/wire", "acme", frozenset({signer.pubkey}),
+                          group="weights", keyring="weights", vpn_only=True)
+    declare(home / "topics" / "weights.toml", default_topic)
+    args.server_trust = str(home / "topics" / "weights.toml")
+    loaded_secondary = cli._load_declaration(args, home / "topics" / "ops.toml")
+    assert loaded_secondary.vpn_only is True
+    assert loaded_secondary.dial_address == "100.64.0.10:8444"
+
+    # A conflicting dial_address on a topic is refused rather than silently overriding the root pin.
+    conflicting = Trust("wss://relay.internal.example/wire", "acme", frozenset({signer.pubkey}),
+                        group="rogue", keyring="rogue", vpn_only=True,
+                        dial_address="100.64.0.99:8444")
+    declare(home / "topics" / "rogue.toml", conflicting)
+    with pytest.raises(ProfileError, match="conflicting pinned dial_address"):
+        cli._load_declaration(args, home / "topics" / "rogue.toml")
+
     token = cli._encode_invite_token(ok, "invite-code-1")
     _, bundle, _, _ = cli._decode_invite_token(token)
     assert "dial_address" not in bundle

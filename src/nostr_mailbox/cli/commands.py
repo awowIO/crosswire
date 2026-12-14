@@ -287,10 +287,14 @@ def _load_declaration(args, path: Path) -> Trust:
         if root.vpn_only:
             if _endpoint(trust) != _endpoint(root):
                 raise _vpn_pin_refusal(str(source), root, str(path), trust)
+            if trust.dial_address and root.dial_address and trust.dial_address != root.dial_address:
+                raise ProfileError("conflicting pinned dial_address")
             trust = replace(trust, relay=root.relay, relay_auth_url=root.relay_auth_url,
                             blossom=root.blossom, allow_cleartext=root.allow_cleartext,
-                            dial_address=root.dial_address)
+                            dial_address=root.dial_address or trust.dial_address)
         elif root.dial_address and _endpoint(trust) == _endpoint(root):
+            if trust.dial_address and trust.dial_address != root.dial_address:
+                raise ProfileError("conflicting pinned dial_address")
             trust = replace(trust, dial_address=trust.dial_address or root.dial_address)
         if root.vpn_only or root.require_encryption:
             trust = replace(trust, vpn_only=trust.vpn_only or root.vpn_only,
