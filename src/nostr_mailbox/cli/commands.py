@@ -289,7 +289,7 @@ def _load_declaration(args, path: Path) -> Trust:
                 raise _vpn_pin_refusal(str(source), root, str(path), trust)
             trust = replace(trust, relay=root.relay, relay_auth_url=root.relay_auth_url,
                             blossom=root.blossom, allow_cleartext=root.allow_cleartext,
-                            dial_address=root.dial_address)
+                            dial_address=root.dial_address or trust.dial_address)
         elif root.dial_address and _endpoint(trust) == _endpoint(root):
             trust = replace(trust, dial_address=trust.dial_address or root.dial_address)
         if root.vpn_only or root.require_encryption:

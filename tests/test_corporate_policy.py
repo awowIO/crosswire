@@ -477,6 +477,27 @@ def test_dial_address_validation_propagation_and_invite_isolation(tmp_path):
     assert loaded_topic.vpn_only is True
     assert loaded_topic.dial_address == "100.64.0.10:8444"
 
+    # An MCP server launched with --topic <other> under CROSSWIRE_VPN_ONLY=1 sets
+    # args.server_trust to that other topic file (which has no dial_address of its own
+    # and inherits vpn_only=True from the env): it must not clobber nostr.toml's
+    # dial_address when loading a sibling topic.
+    other = Trust("wss://relay.internal.example/wire", "acme", frozenset({signer.pubkey}),
+                  group="weights", keyring="weights")
+    declare(home / "topics" / "weights.toml", other)
+    mcp_args = cli.build_parser().parse_args(["--home", str(home), "--topic", "ops", "status"])
+    mcp_args.server_trust = str(home / "topics" / "weights.toml")
+    old_env = os.environ.get("CROSSWIRE_VPN_ONLY")
+    os.environ["CROSSWIRE_VPN_ONLY"] = "1"
+    try:
+        loaded_sibling = cli._load_declaration(mcp_args, home / "topics" / "ops.toml")
+    finally:
+        if old_env is None:
+            os.environ.pop("CROSSWIRE_VPN_ONLY", None)
+        else:
+            os.environ["CROSSWIRE_VPN_ONLY"] = old_env
+    assert loaded_sibling.vpn_only is True
+    assert loaded_sibling.dial_address == "100.64.0.10:8444"
+
     token = cli._encode_invite_token(ok, "invite-code-1")
     _, bundle, _, _ = cli._decode_invite_token(token)
     assert "dial_address" not in bundle
