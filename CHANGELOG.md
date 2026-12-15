@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- `crosswire listen --all-topics` follows, from one process, every topic the persona
+  holds a keyring of (`<home>/keyrings/<persona>/*.json`), one subscription and one
+  thread per topic, into the seat's one spool, each item tagged with its topic and each
+  topic's health recorded under its own name. `--include-broadcasts`, `--kinds`,
+  `--once`, `--no-reconnect`, `--session-id` and `--timeout-seconds` apply to all of
+  them, and `--channel` adds one more channel. A held topic it cannot read (no
+  declaration, a ring that does not open, a write-only member's ring) is left out, said
+  on stderr and listed in `skipped_topics`; a topic whose connection fails for good ends
+  alone, recorded `failed` and listed in `failed`, and the command then exits 1.
+- `crosswire post` takes `--body` in place of the positional message, and
+  `--channel`/`--topic` after the command: a channel id as `listen --channel` and the
+  MCP tools name it (a topic id, `bus`, or `org/<campaign>/bus`). With no journal the
+  post goes to `bus`, and inside a topic (`--topic`, `--channel`) one word alone is the
+  message on its bus, so `crosswire --topic infra post "msg"` and `crosswire post
+  --channel infra --body "msg"` both post there. `bus` or `inbox` alone is still the
+  journal with the message on stdin, two words are still journal and message, and a
+  second journal inside a topic is still refused unless `--allow-journal`.
+
 - A relay URL has one canonical form, `scheme://host[:port][/path]` (lowercase scheme and
   host, no default port, no trailing slash, unreserved path segments), given by
   `profile.canonical_relay_url` (also `nostr_mailbox.canonical_relay_url`). `Trust` makes
