@@ -213,6 +213,7 @@ and `spool --format json` reports its health.
 
 ```bash
 crosswire listen --channel bus
+crosswire listen --all-topics          # every topic this Persona holds, one process
 crosswire spool --format text
 ```
 

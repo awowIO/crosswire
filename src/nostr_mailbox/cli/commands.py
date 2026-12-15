@@ -48,8 +48,9 @@ import sys
 import threading
 import time
 import tomllib
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
 from .._serve import Stopped, stoppable
@@ -127,7 +128,10 @@ from ..storage.profile import (
 )
 from . import selfhost
 
-TRUST_ENV = "NOSTR_MAILBOX_TRUST"
+if TYPE_CHECKING:                       # the MCP server imports this module: no cycle at run time
+    from ..mcp import server as mcp_server
+
+TRUST_ENV ="NOSTR_MAILBOX_TRUST"
 IDENTITY_ENV = "NOSTR_MAILBOX_IDENTITY"
 SEAT_ENV = "NOSTR_MAILBOX_SEAT"
 # What `setup` declares when it is given no --relay or no --campaign: crosswire.sh, the
@@ -647,16 +651,19 @@ def message_key(topic: str, message: Message) -> str:
 JOURNALS = (BUS, INBOX)
 
 
-def _journal(args) -> str:
-    """The journal a bus command names. Inside a topic (`--topic`) that is `bus` (or
-    `inbox`): the topic flag already chose where it goes, and `--topic weights post
-    weights …` would strand the post in a second journal no reader of the topic watches.
-    `--allow-journal` reads or writes such a journal on purpose."""
-    journal = args.topic
+def _journal(args, journal: str | None = None) -> str:
+    """The journal a bus command names (`journal`, else its positional). Inside a topic
+    (`--topic`) that is `bus` (or `inbox`): the topic flag already chose where it goes,
+    and `--topic weights post weights …` would strand the post in a second journal no
+    reader of the topic watches. `--allow-journal` reads or writes such a journal on
+    purpose."""
+    journal = args.topic if journal is None else journal
     if args.topic_trust and journal not in JOURNALS and not args.allow_journal:
+        left_out = (f", or leave it out: `--topic {args.topic_trust} post \"<message>\"`"
+                    if args.command == "post" else "")
         raise ProfileError(
             f"--topic {args.topic_trust} already selects the topic, so its journal is "
-            f"'bus': `--topic {args.topic_trust} {args.command} bus …`. Journal "
+            f"'bus': `--topic {args.topic_trust} {args.command} bus …`{left_out}. Journal "
             f"{journal!r} would be a second one inside topic {args.topic_trust!r} that its "
             "readers never see; nothing was done. To use it on purpose (an old journal), "
             "add --allow-journal")
@@ -1654,16 +1661,66 @@ def cmd_resolve(args) -> dict:
 
 
 # ------------------------------------------------------------------------------- bus
+def _post_channel(args) -> None:
+    """Point `args` where `post --channel` (or `post --topic`) names: a channel id as
+    `listen --channel` and the MCP tools take it ('bus', a topic id, or
+    org/<campaign>/bus), resolved by the same `mcp._resolve`. A topic id is what the
+    top-level `--topic` names; a second, different place beside it is refused."""
+    channel = args.post_channel
+    if channel is None:
+        return
+    from ..mcp import server as mcp
+
+    call = mcp._Call(root=home(args.home), persona=args.identity, trust=args.trust,
+                     topic=args.topic_trust, timeout_seconds=args.timeout_seconds)
+    where = mcp._resolve(call, channel)
+    if args.topic_trust and where.topic != args.topic_trust:
+        raise ProfileError(f"--topic {args.topic_trust} and --channel {channel} name two "
+                           "places to post; nothing was sent. Name one")
+    args.topic_trust = where.topic
+    # `where.flags` are the root flags that put a command there: `--topic=<id>` (set
+    # just above) or, for an org's own bus, `--trust=<its declaration>`.
+    for flag in where.flags:
+        if flag.startswith("--trust="):
+            args.trust = flag.removeprefix("--trust=")
+
+
+def _post_words(args) -> tuple[str, str | None]:
+    """The journal and the text a `post` names (None: the text is read from stdin).
+    `--body` is the text, and then a positional word is the journal. Two words are the
+    journal and the text. No word: the journal is `bus`. One word alone is the journal
+    (the text from stdin), except inside a topic (`--topic`, `--channel`), whose journal
+    is `bus` already: there it is the text, unless it names a journal (`bus`, `inbox`)
+    or `--allow-journal` says it is one."""
+    words = [word for word in (args.topic, args.message) if word is not None]
+    if args.body is not None:
+        if len(words) == 2:
+            raise ProfileError(f"the message is given twice, as {words[1]!r} and as --body; "
+                               "nothing was sent. Give it once")
+        return (words[0] if words else BUS), args.body
+    if len(words) == 2:
+        return words[0], words[1]
+    if not words:
+        return BUS, None
+    [word] = words
+    if args.topic_trust and word not in JOURNALS and not args.allow_journal:
+        return BUS, word
+    return word, None
+
+
 def cmd_post(args) -> dict:
     """`--reply-to` may be a prefix of at least 8 hex digits: it is resolved against
     the journal (`resolve_reply`) before the message is signed, and a reply to no
     message, or to one of several, is refused. `meta` (`origin`) goes along unless
     `--no-meta` or CROSSWIRE_NO_META: where it was written (machine, harness, session)
-    and by whom (`_posting_as`: owner, agent, workspace)."""
-    journal = _journal(args)
+    and by whom (`_posting_as`: owner, agent, workspace). Where it goes and what it says:
+    `_post_channel` and `_post_words`."""
+    _post_channel(args)
+    journal, text = _post_words(args)
+    journal = _journal(args, journal)
     named = ({} if origin.suppressed(flag=args.no_meta)
              else _posting_as(args, _session_id(args)))
-    said = {"body": _text(args.message), "kind": args.kind, "subject": args.subject,
+    said = {"body": _text(text), "kind": args.kind, "subject": args.subject,
             "refs": tuple(args.ref), "to": _listed(args.to), "urgency": args.urgency,
             "meta": origin.meta(no_meta=args.no_meta, session=args.session_id, **named)}
     Message(**said, reply_to=None)          # refused before the relay is dialled
@@ -1708,16 +1765,199 @@ def cmd_watch(args) -> dict:
                        if args.headers_only else "")})
 
 
+@dataclass
+class _Lane:
+    """One channel a `listen` follows: its name in the spool, the parsed root flags
+    that open a session there (`ctx`), its health as the spool records it, what it has
+    said once (rejected records, relay notices), how long it waits before dialling
+    again, and how it ended."""
+    channel: str
+    ctx: argparse.Namespace
+    health: dict
+    rejected: dict[str, str] = field(default_factory=dict)
+    notices: list[str] = field(default_factory=list)
+    delay: float = spool.RECONNECT_FIRST_SECONDS
+    ended: str | None = None
+    error: str | None = None
+
+
+class _Listening:
+    """What one `crosswire listen` shares across the channels it follows: the spool it
+    keeps and for whom, what it keeps (`relevance`), when it ends (`deadline`, `--once`),
+    the ids it has spooled, and a `stop` that ends every lane at once from any thread
+    (`halt` shuts each open socket under its reader)."""
+
+    def __init__(self, args, path: Path, persona: str, seat: str, me: str | None, label,
+                 lanes: list[_Lane]):
+        self.path, self.persona, self.seat, self.me, self.label = path, persona, seat, me, label
+        self.once = args.once
+        self.redial = not (args.once or args.no_reconnect)
+        self.relevance = {"for_me": not args.include_broadcasts, "kinds": _kinds(args),
+                          "session_id": me, "harness": origin.harness()}
+        self.deadline = (None if args.listen_seconds is None
+                         else time.monotonic() + args.listen_seconds)
+        channels = {lane.channel for lane in lanes}
+        self.baseline = {one["id"] for one in spool.read(path) if one["channel"] in channels}
+        self.spooled: list[str] = []
+        self.woke: list[dict] = []
+        self.stop = threading.Event()
+        self._lock = threading.Lock()
+        self._sessions: set[CampaignSession] = set()
+
+    def record(self, lane: _Lane, **changes) -> None:
+        lane.health.update(changes)
+        spool.record_listener(self.path, self.persona, self.seat, lane.channel,
+                              dict(lane.health), session=self.me)
+
+    def halt(self) -> None:
+        with self._lock:
+            self.stop.set()
+            sessions = list(self._sessions)
+        for session in sessions:
+            session.relay.interrupt()
+
+    def follow(self, lane: _Lane) -> str:
+        """Keep `lane`'s channel in the spool until the timeout passes ("timed_out"),
+        `halt` ("stopped") or, with `--once`, a new item is spooled ("woke"). A dropped
+        connection is dialled again with backoff unless `--once` or `--no-reconnect`; a
+        failure that dialling again cannot mend is raised, as is `Stopped`."""
+        while True:
+            try:
+                return self._connection(lane)
+            except Stopped:
+                raise
+            except (NostrError, OSError) as exc:
+                if self.stop.is_set():
+                    return "stopped"
+                if not (self.redial and spool.transient(exc)):
+                    raise
+                left = None if self.deadline is None else self.deadline - time.monotonic()
+                wait = lane.delay if left is None else max(0.0, min(lane.delay, left))
+                self.record(lane, connected=False, last_error=f"{type(exc).__name__}: {exc}",
+                            reconnects=lane.health["reconnects"] + 1)
+                reason = safe_text(str(exc), single_line=True)
+                print(f"crosswire listen: #{lane.channel}: {reason}; dialling again in "
+                      f"{wait:g}s", file=sys.stderr)
+                if self.stop.wait(wait):
+                    return "stopped"
+                if left is not None and left <= lane.delay:
+                    return "timed_out"              # the timeout came first
+                lane.delay = min(2 * lane.delay, spool.RECONNECT_MAX_SECONDS)
+
+    def _connection(self, lane: _Lane) -> str:
+        """One connection to `lane`'s channel, each pass written to the spool."""
+        session = _session(lane.ctx)
+        with self._lock:
+            if self.stop.is_set():
+                return "stopped"
+            self._sessions.add(session)
+        try:
+            with session:
+                if self.stop.is_set():              # halted while it dialled
+                    return "stopped"
+                try:
+                    keep = Relevance(self.seat, session.pubkey, **self.relevance)
+                    backend = NostrRelayChannelBackend(session, session_id=self.me)
+                    passes = backend.tail(BUS, self.seat, deadline=self.deadline)
+                    with contextlib.closing(passes):
+                        for unsettled, signed in passes:
+                            if self._passed(lane, session, keep, unsettled, signed):
+                                return "woke"
+                finally:
+                    lane.notices += [n for n in session.relay.notices if n not in lane.notices]
+        finally:
+            with self._lock:
+                self._sessions.discard(session)
+        return "timed_out"
+
+    def _passed(self, lane: _Lane, session: CampaignSession, keep: Relevance,
+                unsettled: list[Message], signed: list[Message]) -> bool:
+        """Write one pass into the spool; True when it wakes a `--once` listener."""
+        pending = kept(unsettled, own_ids(signed, self.me), keep if keep.filters else None)
+        for ident, why in session.rejected:             # said once, then dropped
+            if ident not in lane.rejected:
+                lane.rejected[ident] = why
+                why = safe_text(why, single_line=True)
+                print(f"crosswire listen: #{lane.channel}: skipped {ident}: {why}",
+                      file=sys.stderr)
+        session.rejected.clear()
+        lane.health.update(connected=True, last_sync_at=int(time.time()))
+        items = [spool.item(m, lane.channel, self.label(m.author)) for m in pending]
+        spool.reconcile(self.path, self.persona, self.seat, lane.channel, items,
+                        listener=dict(lane.health), session=self.me,
+                        alive={m.id for m in unsettled})
+        lane.delay = spool.RECONNECT_FIRST_SECONDS
+        with self._lock:
+            new = [one for one in items
+                   if one["id"] not in self.baseline and one["id"] not in self.spooled]
+            self.spooled += [one["id"] for one in new]
+            if self.once and new:
+                self.woke += new
+                return True
+        return False
+
+
+def _listen_lanes(args, call: mcp_server._Call
+                  ) -> tuple[list[tuple[str, mcp_server._Where]], list[dict]]:
+    """The channels a `listen` follows, each with where it is, and the held topics it
+    cannot follow, each with why. `--channel` alone (default: bus) is one channel.
+    `--all-topics` is every topic this persona holds a keyring of,
+    `<home>/keyrings/<persona>/*.json` (and `--channel` too, when given); one whose
+    declaration is missing, whose ring does not open, or that holds no read key (a
+    write-only member's) is left out, and said on stderr and in `skipped_topics`."""
+    from ..mcp import server as mcp
+
+    def named(where) -> str:
+        channel = where.topic or where.channel
+        if channel == BUS and call.trust:       # as a server started with no flags names it
+            plain = mcp._bus(mcp._Call(root=call.root, persona=call.persona))
+            channel = mcp._bus_id(Trust.load(call.trust).campaign, plain)
+        return channel
+
+    if not args.all_topics:
+        where = mcp._resolve(call, args.channel)
+        return [(named(where), where)], []
+    found, skipped = [], []
+    if args.channel is not None:
+        where = mcp._resolve(call, args.channel)
+        found.append((named(where), where))
+    for topic in keyrings.held(call.root, call.persona):
+        try:
+            where = mcp._resolve(call, topic)
+            trust = Trust.load(mcp._topic_file(call.root, topic))
+            if trust.keyring is not None and not KeyRing.open(call.root, trust,
+                                                              call.persona).epochs:
+                raise ProfileError(f"persona {call.persona!r} holds no read key of topic "
+                                   f"{topic!r} (a write-only member): nothing to read")
+        except NostrError as exc:
+            skipped.append({"topic": topic, "reason": str(exc)})
+            print(f"crosswire listen: not following topic {topic!r}: "
+                  f"{safe_text(str(exc), single_line=True)}", file=sys.stderr)
+            continue
+        if all(channel != topic for channel, _ in found):
+            found.append((topic, where))
+    if not found:
+        rings = keyrings.keyring_path(call.root, call.persona, "_").parent
+        left_out = f"; left out: {[one['topic'] for one in skipped]}" if skipped else ""
+        raise ProfileError(f"--all-topics: persona {call.persona!r} holds no topic it can "
+                           f"read here ({rings}/*.json{left_out}); nothing to listen to")
+    return found, skipped
+
+
 def cmd_listen(args) -> dict:
     """`crosswire listen`: keeps this seat's spool current from one live subscription
-    (`spool`'s module docstring says what it writes). Ends when the timeout passes,
-    when a signal stops it, or, with `--once`, once an item that was not in the spool
-    when it started is there (exit 1 if the timeout passes first), whichever writer of
-    the spool put it there: an MCP server watching the same channel may spool it first.
-    `spooled` lists those ids, and a wake prints their spool `items` too. A dropped
-    connection is dialled again with backoff (`spool.RECONNECT_FIRST_SECONDS` doubling
-    to `spool.RECONNECT_MAX_SECONDS`) unless `--once` or `--no-reconnect`, which end on
-    it with the error."""
+    per channel (`spool`'s module docstring says what it writes), all in this one
+    process: `--channel` (default: bus), or with `--all-topics` every topic this persona
+    holds a keyring of (`_listen_lanes`), each item tagged with its channel. Ends when
+    the timeout passes, when a signal stops it, or, with `--once`, once an item that was
+    not in the spool when it started is there (exit 1 if the timeout passes first),
+    whichever writer of the spool put it there: an MCP server watching the same channel
+    may spool it first. `spooled` lists those ids, and a wake prints their spool `items`
+    too. A dropped connection is dialled again with backoff
+    (`spool.RECONNECT_FIRST_SECONDS` doubling to `spool.RECONNECT_MAX_SECONDS`) unless
+    `--once` or `--no-reconnect`, which end on it with the error: the whole command for
+    one channel; under `--all-topics` that topic's lane, recorded `failed` in the spool,
+    said on stderr and in `failed`, and the command exits 1 once it ends."""
     from ..mcp import server as mcp
 
     root, persona, seat = home(args.home), args.identity, _seat(args)
@@ -1725,105 +1965,122 @@ def cmd_listen(args) -> dict:
     path = spool.spool_path(root, persona, seat, me)
     call = mcp._Call(root=root, persona=persona, trust=args.trust, topic=args.topic_trust,
                      timeout_seconds=args.timeout_seconds)
-    where = mcp._resolve(call, args.channel)
-    channel = where.topic or where.channel
-    if channel == BUS and call.trust:           # as a server started with no flags names it
-        plain = mcp._bus(mcp._Call(root=root, persona=persona))
-        channel = mcp._bus_id(Trust.load(call.trust).campaign, plain)
-    ctx = call.parse(["watch"], options=[("seat", seat)], scope=where.flags,
-                     positionals=[BUS])
-    relevance = {"for_me": not args.include_broadcasts, "kinds": _kinds(args),
-                 "session_id": me, "harness": origin.harness()}
-    label = mcp._labels(call)
-    deadline = None if args.listen_seconds is None else time.monotonic() + args.listen_seconds
-    redial = not (args.once or args.no_reconnect)
-    out: dict = {"channel": channel, "seat": seat, "spool": str(path), "spooled": [],
-                 "ended": "timed_out"}
+    found, skipped = _listen_lanes(args, call)
+    lanes = [_Lane(channel, call.parse(["watch"], options=[("seat", seat)],
+                                       scope=where.flags, positionals=[BUS]),
+                   health={"pid": os.getpid(), "host": spool.host(), "connected": False,
+                           "started_at": int(time.time()), "last_sync_at": None,
+                           "last_error": None, "reconnects": 0, "ended": None})
+             for channel, where in found]
+    listening = _Listening(args, path, persona, seat, me, mcp._labels(call), lanes)
+    out: dict = ({"channels": [lane.channel for lane in lanes]} if args.all_topics
+                 else {"channel": lanes[0].channel})
+    out.update({"seat": seat, "spool": str(path), "spooled": listening.spooled,
+                "ended": "timed_out"})
     if me is not None:
         out["session_id"] = me
-    health = {"pid": os.getpid(), "host": spool.host(), "connected": False,
-              "started_at": int(time.time()), "last_sync_at": None, "last_error": None,
-              "reconnects": 0, "ended": None}
-
-    def record(**changes) -> None:
-        health.update(changes)
-        spool.record_listener(path, persona, seat, channel, dict(health), session=me)
-
-    rejected: dict[str, str] = {}
-    notices: list[str] = []
-    delay = spool.RECONNECT_FIRST_SECONDS
-    baseline = {one["id"] for one in spool.read(path) if one["channel"] == channel}
-    with stoppable():
-        try:
-            record()
-            while True:
-                try:
-                    with _session(ctx) as session:
-                        try:
-                            keep = Relevance(seat, session.pubkey, **relevance)
-                            backend = NostrRelayChannelBackend(session, session_id=me)
-                            passes = backend.tail(BUS, seat, deadline=deadline)
-                            with contextlib.closing(passes):
-                                for unsettled, signed in passes:
-                                    pending = kept(unsettled, own_ids(signed, me),
-                                                   keep if keep.filters else None)
-                                    for ident, why in session.rejected:  # said once, dropped
-                                        if ident not in rejected:
-                                            rejected[ident] = why
-                                            why = safe_text(why, single_line=True)
-                                            print(f"crosswire listen: skipped {ident}: {why}",
-                                                  file=sys.stderr)
-                                    session.rejected.clear()
-                                    health.update(connected=True, last_sync_at=int(time.time()))
-                                    items = [spool.item(m, channel, label(m.author))
-                                             for m in pending]
-                                    spool.reconcile(path, persona, seat, channel, items,
-                                                    listener=dict(health), session=me,
-                                                    alive={m.id for m in unsettled})
-                                    delay = spool.RECONNECT_FIRST_SECONDS
-                                    new = [one for one in items if one["id"] not in baseline
-                                           and one["id"] not in out["spooled"]]
-                                    out["spooled"] += [one["id"] for one in new]
-                                    if args.once and new:
-                                        out["ended"] = "woke"
-                                        out["items"] = new
-                                        break
-                        finally:
-                            notices += [n for n in session.relay.notices if n not in notices]
-                    break
-                except Stopped:
-                    raise
-                except (NostrError, OSError) as exc:
-                    if not (redial and spool.transient(exc)):
-                        raise
-                    left = None if deadline is None else deadline - time.monotonic()
-                    wait = delay if left is None else max(0.0, min(delay, left))
-                    record(connected=False, last_error=f"{type(exc).__name__}: {exc}",
-                           reconnects=health["reconnects"] + 1)
-                    reason = safe_text(str(exc), single_line=True)
-                    print(f"crosswire listen: {reason}; dialling again in {wait:g}s",
-                          file=sys.stderr)
-                    time.sleep(wait)
-                    if left is not None and left <= delay:
-                        break                       # the timeout came first
-                    delay = min(2 * delay, spool.RECONNECT_MAX_SECONDS)
-        except Stopped as exc:
-            out["ended"] = "stopped"
-            print(f"crosswire listen: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
-        except (NostrError, OSError) as exc:
-            record(connected=False, last_error=f"{type(exc).__name__}: {exc}", ended="failed")
-            raise
-        with contextlib.suppress(Stopped):      # a second signal while it says it ended
-            record(connected=False, ended=out["ended"])
-    if health["reconnects"]:
-        out["reconnects"] = health["reconnects"]
+    if skipped:
+        out["skipped_topics"] = skipped
+    if args.all_topics:
+        _listen_all(listening, lanes, out)
+    else:
+        _listen_one(listening, lanes[0], out)
+    if listening.woke:
+        out["ended"], out["items"] = "woke", listening.woke
+    rejected = [{"id": ident, "reason": why, **({"channel": lane.channel}
+                                                   if args.all_topics else {})}
+                for lane in lanes for ident, why in lane.rejected.items()]
     if rejected:
-        out["rejected"] = [{"id": ident, "reason": why} for ident, why in rejected.items()]
+        out["rejected"] = rejected
+    notices = list(dict.fromkeys(n for lane in lanes for n in lane.notices))
     if notices:
         out["relay_notices"] = notices
     if args.once and not out["spooled"]:
         out["_exit"] = 1
     return out
+
+
+def _listen_one(listening: _Listening, lane: _Lane, out: dict) -> None:
+    """One channel, followed in this thread: a signal stops it where it waits, and a
+    failure ends the command with the error."""
+    with stoppable():
+        try:
+            listening.record(lane)
+            out["ended"] = listening.follow(lane)
+        except Stopped as exc:
+            out["ended"] = "stopped"
+            print(f"crosswire listen: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
+        except (NostrError, OSError) as exc:
+            listening.record(lane, connected=False, last_error=f"{type(exc).__name__}: {exc}",
+                             ended="failed")
+            raise
+        with contextlib.suppress(Stopped):      # a second signal while it says it ended
+            listening.record(lane, connected=False, ended=out["ended"])
+    if lane.health["reconnects"]:
+        out["reconnects"] = lane.health["reconnects"]
+
+
+def _listen_all(listening: _Listening, lanes: list[_Lane], out: dict) -> None:
+    """Every lane in a thread of its own, this thread waiting for them under the
+    signal handlers: a signal, or a lane that wakes a `--once` listener, halts the rest.
+    A lane that fails ends alone; the command waits for the others."""
+    lock, finished, running = threading.Lock(), threading.Event(), [len(lanes)]
+
+    def run(lane: _Lane) -> None:
+        try:
+            try:
+                lane.ended = listening.follow(lane)
+            except BaseException as exc:        # NostrError, OSError, or a bug said whole
+                lane.ended, lane.error = "failed", f"{type(exc).__name__}: {exc}"
+                print(f"crosswire listen: #{lane.channel} stopped: "
+                      f"{safe_text(lane.error, single_line=True)}", file=sys.stderr)
+                if not isinstance(exc, (NostrError, OSError)):
+                    raise
+            finally:
+                listening.record(lane, connected=False, ended=lane.ended,
+                                 **({"last_error": lane.error} if lane.error else {}))
+        finally:                                # however it ended, the wait hears of it
+            if lane.ended == "woke":
+                listening.halt()
+            with lock:
+                running[0] -= 1
+                if not running[0]:
+                    finished.set()
+
+    threads = [threading.Thread(target=run, args=(lane,), daemon=True,
+                                name=f"crosswire-listen-{lane.channel}") for lane in lanes]
+    with stoppable():
+        try:
+            for lane in lanes:
+                listening.record(lane)
+            for thread in threads:
+                thread.start()
+            finished.wait()
+        except Stopped as exc:
+            out["ended"] = "stopped"
+            print(f"crosswire listen: {safe_text(str(exc), single_line=True)}", file=sys.stderr)
+        finally:
+            listening.halt()
+            for thread in threads:
+                while thread.is_alive():
+                    with contextlib.suppress(Stopped):  # a second signal while they end
+                        thread.join()
+            for lane in lanes:                  # a signal came before its thread started
+                if lane.ended is None:
+                    lane.ended = "stopped"
+                    with contextlib.suppress(Stopped):
+                        listening.record(lane, connected=False, ended=lane.ended)
+    failed = [{"channel": lane.channel, "error": lane.error} for lane in lanes
+              if lane.ended == "failed"]
+    if failed:
+        out["failed"] = failed
+        out["_exit"] = 1
+        if len(failed) == len(lanes):
+            out["ended"] = "failed"
+    reconnects = {lane.channel: lane.health["reconnects"] for lane in lanes
+                  if lane.health["reconnects"]}
+    if reconnects:
+        out["reconnects"] = reconnects
 
 
 def cmd_spool(args) -> str:
@@ -2839,8 +3096,16 @@ def build_parser(prog: str = "nostr-mailbox",
     seat(p)
 
     p = add(sub, "post", cmd_post, "publish to bus or a campaign topic")
-    p.add_argument("topic")
+    p.add_argument("topic", nargs="?", metavar="journal",
+                   help=f"{BUS} (the default), {INBOX} or a campaign topic's journal. Inside "
+                        "a topic (--topic, --channel) one word alone is the message unless "
+                        f"it is {BUS} or {INBOX}")
     p.add_argument("message", nargs="?", help="the message ('-' or omitted: stdin)")
+    p.add_argument("--body", help="the message, in place of the positional one ('-': stdin)")
+    p.add_argument("--channel", "--topic", dest="post_channel", metavar="CHANNEL",
+                   help="where to post: a topic id (as the top-level --topic), 'bus', or "
+                        "org/<campaign>/bus, as `listen --channel` and the MCP tools name "
+                        "it. The journal is then bus")
     p.add_argument("--kind", default="message",
                    help="handoff, finding, question, answer, claim, checkpoint, …")
     p.add_argument("--subject", default="")
@@ -2888,7 +3153,12 @@ def build_parser(prog: str = "nostr-mailbox",
     p = add(sub, "listen", cmd_listen,
             "keep this seat's spool of relevant messages current: a local file the "
             "`spool` command (and the harness hooks) read without touching the relay")
-    p.add_argument("--channel", help="'bus' (default), a topic id, or org/<campaign>/bus")
+    p.add_argument("--channel", help="'bus' (default), a topic id, or org/<campaign>/bus; "
+                                     "with --all-topics, one more channel beside them")
+    p.add_argument("--all-topics", action="store_true",
+                   help="follow every topic this persona holds a keyring of "
+                        "(<home>/keyrings/<persona>/*.json) from this one process, each "
+                        "spooled item tagged with its topic")
     seat(p)
     session_id(p)
     relevance(p)

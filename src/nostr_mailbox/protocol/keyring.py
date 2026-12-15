@@ -76,6 +76,13 @@ def keyring_path(home: Path, persona: str, name: str) -> Path:
     return Path(home) / "keyrings" / persona / f"{name}.json"
 
 
+def held(home: Path, persona: str) -> list[str]:
+    """The topics `persona` holds a ring of in this home, by name: each
+    `<home>/keyrings/<persona>/<topic>.json`. A ring from before rings had owners is not
+    among them until it is opened (`_adopt_unowned`)."""
+    return sorted(p.stem for p in keyring_path(home, persona, "_").parent.glob("*.json"))
+
+
 def _adopt_unowned(home: Path, persona: str, name: str) -> None:
     """Move `<home>/keyrings/<name>.json`, a ring from before rings had owners, to
     `persona`'s place, when this home's one identity is `persona`. With several

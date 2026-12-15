@@ -156,7 +156,7 @@ python3 <skill_dir>/scripts/nostr_mailbox.py watch bus --for-me --kinds handoff,
 ## 2a. Addressing, sessions, relevance and the spool
 
 ```bash
-python3 <skill_dir>/scripts/nostr_mailbox.py listen --channel bus
+python3 <skill_dir>/scripts/nostr_mailbox.py listen --all-topics  # or --channel bus
 python3 <skill_dir>/scripts/nostr_mailbox.py --topic <t> listen --once --timeout-seconds 600
 python3 <skill_dir>/scripts/nostr_mailbox.py spool --format hook --mark-seen  # local file only
 python3 <skill_dir>/scripts/nostr_mailbox.py spool --format json   # items and listener health
@@ -363,7 +363,7 @@ python3 <skill_dir>/scripts/nostr_mailbox.py topic sync
 python3 <skill_dir>/scripts/nostr_mailbox.py --topic wave-7 read bus      # any command, in the topic
 ```
 
-- Inside `--topic` the journal is `bus`: another (`--topic wave-7 post wave-7 …`) is
+- Inside `--topic` the journal is `bus` (`--topic wave-7 post "msg"`); another is
   refused unless `--allow-journal`.
 - `--role`: `read-write` (default) and `read-only` get the topic's keys. `write-only`
   gets none, ever: it writes `mail send --to <keeper> --part topic:<topic>` (§10).
